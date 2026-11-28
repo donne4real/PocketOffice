@@ -14,6 +14,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      # A single misplaced `const` once kept all of Calc from loading. Most
+      # modules only run in the browser checks below, so parse every script
+      # here first; that takes a second and needs nothing else.
+      - name: Every script parses
+        run: |
+          for f in js/*.js scripts/*.js tests/*.js tests/browser/*.js sw.js; do
+            node --check "$f" || exit 1
+          done
       - run: npm test
 
   e2e:

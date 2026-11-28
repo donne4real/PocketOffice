@@ -37,7 +37,9 @@ const results = [];
 function check(name, ok, detail = '') { results.push({ name, ok: !!ok, detail }); console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? '  — ' + detail : '')); }
 
 (async () => {
-  const b = await launch({ browser: BROWSER, profile: path.join(require('os').tmpdir(), 'pocketoffice-e2e-profile') });
+  // `let`: the last section hands the role of "the page under test" to a
+  // second tab, after closing this one.
+  let b = await launch({ browser: BROWSER, profile: path.join(require('os').tmpdir(), 'pocketoffice-e2e-profile') });
   const load = async (url = BASE) => { await b.goto(url); await b.evaluate(HELPERS); await b.evaluate(`T.waitFor(() => document.querySelector('.calc-cell') && document.querySelector('#writerTabs .te-tab'))`); await b.evaluate('T.sleep(300)'); };
   const run = (fn) => b.evaluate('(' + fn.toString() + ')()');
   try {
@@ -531,7 +533,7 @@ function check(name, ok, detail = '') { results.push({ name, ok: !!ok, detail })
       // Not a backup -> refused. A crafted backup -> bad keys dropped, Writer HTML cleaned.
       try { await Backup.read(new Uint8Array([1, 2, 3])); out.bad = 'accepted'; } catch (e) { out.bad = e.message; }
       const evil = new JSZip();
-      evil.file('pocketoffice-backup.json', JSON.stringify({ app: 'PocketOffice', records: [
+      evil.file('pocketoffice-backup.json', JSON.stringify({ app: 'PocketOffice', format: 1, records: [
         { key: 'writer:docs', value: { docs: [{ id: 'w1', name: 'x.html', html: '<p onclick="x()">hi</p><scr' + 'ipt>window.BKPWN=1</scr' + 'ipt>' }] } },
         { key: 'fs:lastHandle', value: {} }, { key: '../bad', value: 1 }] }));
       const r = await Backup.read(await evil.generateAsync({ type: 'uint8array' }));
@@ -609,6 +611,50 @@ function check(name, ok, detail = '') { results.push({ name, ok: !!ok, detail })
     }));
     check('Text Editor: v1 autosave migrated', mig.session.includes('old-notes.txt=from v1') && mig.legacy === 0, JSON.stringify(mig));
 
+    // ---------- Changes made just before leaving ----------
+    // Real reloads. The pagehide check further up fakes the event and keeps the
+    // page alive, which is not what a reload does: the IndexedDB write started
+    // on the way out did not finish, and whatever was typed in the last 0.8 s
+    // was lost. It is now journaled synchronously and replayed at the next start.
+    await load();
+    await run(async () => {
+      T.app('text'); await T.sleep(50);
+      const ta = document.getElementById('teTextarea');
+      ta.value = 'typed just before reloading'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      T.app('writer'); await T.sleep(50);
+      const ed = document.querySelector('.writer-doc');
+      ed.innerHTML = '<p>typed just before reloading</p>'; ed.dispatchEvent(new Event('input', { bubbles: true }));
+      T.app('calc'); await T.sleep(50);
+      await T.setCell('B2', '22');
+    });
+    await b.goto(BASE); await b.evaluate(HELPERS);
+    await b.evaluate(`T.waitFor(() => document.querySelector('#writerTabs .te-tab'))`); await b.evaluate('T.sleep(200)');
+    const kept = await run(async () => {
+      const out = { calc: T.cell('B2') && T.cell('B2').textContent, tool: document.querySelector('.app-tab.active').dataset.app };
+      T.app('writer'); await T.sleep(50); out.writer = document.querySelector('.writer-doc').textContent.trim();
+      T.app('text'); await T.sleep(50); out.text = document.getElementById('teTextarea').value;
+      return out;
+    });
+    check('A change made just before a real reload is kept (Text Editor, Writer, Calc)',
+      kept.text === 'typed just before reloading' && kept.writer === 'typed just before reloading' && kept.calc === '22', JSON.stringify(kept));
+    check('Reopens on the tool that was in use', kept.tool === 'calc', kept.tool);
+
+    // An opened file must not carry the ids the shell looks up for its own
+    // messages and dialogs: <div id="dialogRoot"> used to capture them.
+    await run(async () => {
+      T.app('writer'); await T.sleep(50);
+      T.fakeOpen({ name: 'ids.html', bytes: new Uint8Array(), encoding: 'utf-8', text: async () => '<p>Harmless text</p><div id="dialogRoot"></div><div id="toasts"></div><a name="x" href="#x">link</a>' });
+      document.querySelector('#writerToolbar .tb-btn[title="Open…"]').click();
+      await T.waitFor(() => [...document.querySelectorAll('#writerTabs .te-tab.active .name')].some(n => n.textContent.includes('ids.html')));
+      await T.sleep(100);
+    });
+    check('Opened HTML: the app\'s own element ids are stripped from it', await run(async () => {
+      UI.toast('a toast of the app');
+      await T.sleep(50);
+      return document.querySelectorAll('[id=toasts]').length === 1 && document.querySelectorAll('#toasts .toast').length > 0
+        && !document.querySelector('.writer-doc [id], .writer-doc [name]') && !!document.querySelector('.writer-doc a');
+    }));
+
     // ---------- Standalone build ----------
     await b.goto(BASE + 'PocketOffice-standalone.html');
     await b.evaluate(HELPERS);
@@ -660,6 +706,62 @@ function check(name, ok, detail = '') { results.push({ name, ok: !!ok, detail })
     } finally {
       if (offServer) offServer.kill();
     }
+
+    // ---------- Launched from the folder (file://) ----------
+    // The README's first instruction is to double-click index.html. Nothing
+    // above loads the app that way (the checks run against a local server), so
+    // the manifest error the folder copy logged was never seen here.
+    const folderPath = ROOT.replace(/\\/g, '/').replace(/ /g, '%20');
+    const fromFolder = await b.newPage('file://' + (folderPath.startsWith('/') ? '' : '/') + folderPath + '/index.html');
+    await fromFolder.evaluate(HELPERS);
+    const folderUp = await fromFolder.evaluate(`T.waitFor(() => !!document.querySelector('.calc-cell') && !!document.querySelector('#writerTabs .te-tab'))`);
+    const folderWorks = folderUp && await fromFolder.evaluate(`(async () => {
+      T.app('calc'); await T.sleep(50);
+      await T.setCell('A1', '=1+1');
+      await Storage.save('probe:folder', 1);
+      const stored = (await Storage.load('probe:folder')) === 1;
+      await Storage.remove('probe:folder');
+      return T.cell('A1').textContent === '2' && stored;
+    })()`);
+    const folderErrors = fromFolder.errors.filter(e => !/favicon/.test(e));
+    check('file:// (double-clicked from the folder): app, formulas and autosave storage work', folderWorks, String(folderWorks));
+    check('file://: nothing in the console', folderErrors.length === 0, folderErrors.slice(0, 4).join('\n    '));
+
+    // ---------- Two windows (last: it closes this tab) ----------
+    // Every tool saves its whole session, so two windows used to overwrite
+    // each other's work: whichever autosaved last won, and the other window's
+    // edits were gone at the next start.
+    await load();
+    const second = await b.newPage(BASE);
+    await second.evaluate(HELPERS);
+    await second.evaluate(`T.waitFor(() => !!document.querySelector('#writerTabs .te-tab') && Storage.role !== null)`);
+    check('Second window: autosave is paused, and the window says why',
+      await second.evaluate(`Storage.role === 'secondary' && /already open in another window/.test((document.getElementById('pausedBar') || { textContent: '' }).textContent)`));
+    check('First window keeps autosave', await b.evaluate(`Storage.role === 'primary'`));
+    const sessionTexts = () => `(async () => (await Storage.load('texteditor:session')).buffers.map(x => x.text).join('|'))()`;
+    const beforeSecond = await b.evaluate(sessionTexts());
+    await second.evaluate(`(async () => {
+      T.app('text'); await T.sleep(50);
+      const ta = document.getElementById('teTextarea');
+      ta.value = 'typed in the second window'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+      TextEditor.flush(); await T.sleep(400);
+    })()`);
+    check("Second window does not overwrite the first window's documents", await b.evaluate(sessionTexts()) === beforeSecond);
+    // The first window is closed. The second one asks which documents to keep
+    // and saves nothing until the user answers.
+    const { targetInfo } = await b.send('Target.getTargetInfo');
+    const firstErrors = b.errors.splice(0);
+    await second.send('Target.closeTarget', { targetId: targetInfo.targetId });
+    await second.evaluate(`T.waitFor(() => /Keep this window/.test((document.getElementById('pausedBar') || { textContent: '' }).textContent), 15000)`);
+    check('First window closed: the second asks which documents to keep, saving nothing yet',
+      await second.evaluate(`Storage.role === 'secondary'`) && await second.evaluate(sessionTexts()) === beforeSecond);
+    await second.evaluate(`[...document.querySelectorAll('#pausedBar button')].find(x => /Keep this window/.test(x.textContent)).click()`);
+    await second.evaluate('T.sleep(500)');
+    check('After "Keep this window\'s documents": autosave is back on and its documents are saved',
+      await second.evaluate(`Storage.role === 'primary' && !document.getElementById('pausedBar')`)
+      && (await second.evaluate(sessionTexts())).includes('typed in the second window'));
+    second.errors.push(...firstErrors);
+    b = second;
   } catch (e) {
     check('harness', false, e.stack || e.message);
   } finally {

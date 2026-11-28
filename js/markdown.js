@@ -388,8 +388,8 @@ function hello() {
   }
 
   // Page is being hidden/closed: write any pending autosave now.
-  function flush() {
-    if (autosaveTimer) autosaveNow();
+  function flush(force) {
+    if (force || autosaveTimer) autosaveNow();
   }
 
   return { boot, onActivate, flush, undo: doUndo, redo: doRedo };

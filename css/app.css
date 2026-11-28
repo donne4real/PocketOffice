@@ -140,6 +140,20 @@ input, select, textarea { font-family: inherit; font-size: inherit; color: #1c1e
 .tool-panel { display: none; flex: 1; flex-direction: column; min-height: 0; }
 .tool-panel.active { display: flex; }
 
+/* Notice shown while autosave is paused because PocketOffice is already open
+   in another window (js/app.js) */
+.paused-bar {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 8px 12px;
+  background: #fff4db;
+  background: color-mix(in srgb, var(--warn) 16%, var(--surface));
+  border-bottom: 1px solid var(--warn);
+  color: var(--text);
+  font-size: 13px; line-height: 1.45;
+  flex-shrink: 0;
+}
+.paused-bar span { flex: 1 1 320px; }
+
 /* Toolbars (shared look, used by all apps) */
 .toolbar {
   display: flex;
@@ -173,6 +187,9 @@ input, select, textarea { font-family: inherit; font-size: inherit; color: #1c1e
 .tb-btn.ghost { color: var(--text-dim); }
 .tb-btn.icon-only { width: 32px; padding: 0; justify-content: center; }
 .tb-btn.active { background: var(--accent-soft); color: var(--accent); }
+/* A tool marks a button this way when something in the page is not saved yet
+   (PDF Tools has no autosave, so its Save button shows it). */
+.tb-btn.needs-save { box-shadow: inset 0 -3px 0 var(--warn); }
 .tb-sep {
   width: 1px; height: 22px; background: var(--border-soft);
   margin: 0 5px;
@@ -518,6 +535,15 @@ input, select, textarea { font-family: inherit; font-size: inherit; color: #1c1e
 }
 .writer-doc a { color: var(--accent); }
 .writer-doc img { max-width: 100%; }
+/* Tables opened from a Word file or a web page usually carry no borders (the
+   converter does not read them), which made them look like plain lines of
+   text. Faint gridlines on screen only show the structure while editing, as
+   Word does; tables inserted here have their own inline borders, which win. */
+.writer-doc table { border-collapse: collapse; }
+.writer-doc td, .writer-doc th { padding: 4px 8px; }
+@media screen {
+  .writer-doc td, .writer-doc th { border: 1px dotted #b9bec7; min-width: 2em; }
+}
 /* Page break marker: a labelled dashed line on screen, nothing on paper */
 .writer-doc hr.page-break {
   border: 0; border-top: 2px dashed var(--accent);
@@ -566,7 +592,20 @@ body.theme-dark .writer-doc { color: #222; background: #fdfdfd; }
   color: var(--text-dim); font-weight: 500;
   border-right: 1px solid var(--border-soft);
 }
-.calc-body { display: grid; grid-template-columns: 44px repeat(var(--calc-cols, 100), 92px); align-content: start; }
+/* The grid grows as the user scrolls down (js/calc.js). That needs something
+   to scroll: on a tall window the first 21 rows did not fill it, the wheel
+   had nothing to move, and the rows below could not be reached with the
+   mouse. The body is kept a little taller than the window so it always is. */
+.calc-body { min-height: calc(100% + 240px); }
+/* One element per row, so that adding a row lays out that row only: with
+   every cell a child of one grid, each added row laid out all 100,000 cells
+   again. The width is fixed, or a row would be only as wide as the window
+   and its row number would scroll away sideways. */
+.calc-row {
+  display: grid; grid-template-columns: 44px repeat(var(--calc-cols, 100), 92px);
+  width: calc(44px + var(--calc-cols, 100) * 92px);
+  height: 26px;
+}
 .calc-rowhead {
   position: sticky; left: 0; z-index: 3;
   background: var(--surface-2);
@@ -610,7 +649,9 @@ body.theme-dark .calc-cell.calc-num { color: var(--text); }
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   border: 1px solid var(--accent);
 }
-/* Frozen row 1 stays under the column letters while scrolling */
+/* Frozen row 1 stays under the column letters while scrolling. The row
+   element sticks as a whole (its cells cannot stick on their own inside it). */
+.calc-row.frozen { position: sticky; top: 26px; z-index: 2; background: var(--surface-2); box-shadow: 0 1px 0 var(--border); }
 .calc-cell.frozen {
   position: sticky; top: 26px; z-index: 2;
   background: var(--surface-2);
@@ -618,6 +659,7 @@ body.theme-dark .calc-cell.calc-num { color: var(--text); }
 }
 .calc-rowhead.frozen { top: 26px; z-index: 4; box-shadow: 0 1px 0 var(--border); }
 /* Rows hidden by a filter */
+.calc-row.row-hidden { display: none; }
 .calc-cell.row-hidden, .calc-rowhead.row-hidden { display: none; }
 .calc-body.filtered .calc-rowhead { color: var(--accent); font-weight: 600; }
 /* Format bar (second toolbar row) */
@@ -879,7 +921,8 @@ body.theme-dark .calc-cell.calc-num { color: var(--text); }
   /* Calc: show the grid as a plain table, hide empty area beyond data */
   .calc-wrap, .calc-content { overflow: visible !important; height: auto !important; display: block !important; }
   .calc-content { position: static !important; background: #fff !important; }
-  .calc-body { position: static !important; display: table !important; width: auto !important; grid-template-columns: none !important; }
+  .calc-body { position: static !important; display: table !important; width: auto !important; min-height: 0 !important; }
+  .calc-row { position: static !important; display: table-row !important; width: auto !important; height: auto !important; }
   .calc-rowhead { display: none !important; }
   .calc-cell { display: table-cell !important; height: auto !important; min-height: 20px; padding: 3px 6px !important;
     border: 1px solid #999 !important; color: #000 !important; overflow: visible !important; }

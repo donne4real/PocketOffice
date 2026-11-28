@@ -167,12 +167,29 @@ const DocExport = (() => {
       } else if (tag === 'HR') {
         blocks.push({ type: el.classList.contains('page-break') ? 'pagebreak' : 'hr' });
       } else if (tag === 'TABLE') {
-        const rows = [...el.querySelectorAll('tr')].filter(tr => tr.closest('table') === el).map(tr =>
-          [...tr.children].filter(c => c.tagName === 'TD' || c.tagName === 'TH').map(c => ({
-            header: c.tagName === 'TH',
-            runs: runsOf([...c.childNodes]),
-          })));
-        if (rows.length) blocks.push({ type: 'table', rows });
+        // Each cell keeps its place and size in the table, merged cells
+        // included, so both writers can lay them out as the document has them.
+        const trs = [...el.querySelectorAll('tr')].filter(tr => tr.closest('table') === el);
+        const cellsOf = (tr) => [...tr.children].filter(c => c.tagName === 'TD' || c.tagName === 'TH');
+        const span = (c) => Math.max(1, parseInt(c.getAttribute('colspan'), 10) || 1);
+        const cols = Math.max(1, ...trs.map(tr => cellsOf(tr).reduce((n, c) => n + span(c), 0)));
+        let held = new Array(cols).fill(0);   // rows still covered, per column, by a cell from above
+        const rows = trs.map(tr => {
+          const below = held.map(n => Math.max(0, n - 1));
+          let ci = 0;
+          const cells = cellsOf(tr).map(c => {
+            while (ci < cols && held[ci] > 0) ci++;
+            const colSpan = Math.max(1, Math.min(span(c), cols - ci));
+            const rowSpan = Math.max(1, parseInt(c.getAttribute('rowspan'), 10) || 1);
+            for (let k = 0; k < colSpan; k++) below[ci + k] = rowSpan - 1;
+            const cell = { header: c.tagName === 'TH', runs: runsOf([...c.childNodes]), col: Math.min(ci, cols - 1), colSpan, rowSpan };
+            ci += colSpan;
+            return cell;
+          });
+          held = below;
+          return cells;
+        });
+        if (rows.length) blocks.push({ type: 'table', rows, cols });
       } else if (tag === 'BLOCKQUOTE') {
         container(el, Object.assign({}, ctx, { quote: true }));
       } else if (tag === 'P' || tag === 'LI') {
@@ -215,11 +232,114 @@ const DocExport = (() => {
     return out;
   }
 
+  // The cells of each table row in order, with an empty cell wherever a row
+  // leaves a column uncovered (a table from an HTML file can be ragged), and
+  // nothing where a merged cell from a row above still holds the column.
+  function tableRows(b) {
+    let held = new Array(b.cols).fill(0);
+    return b.rows.map(cells => {
+      const byCol = new Map(cells.map(c => [c.col, c]));
+      const covered = new Array(b.cols).fill(false);
+      cells.forEach(c => { for (let k = 0; k < c.colSpan && c.col + k < b.cols; k++) covered[c.col + k] = true; });
+      const out = [];
+      for (let ci = 0; ci < b.cols; ci++) {
+        if (byCol.has(ci)) out.push(byCol.get(ci));
+        else if (!covered[ci] && held[ci] === 0) out.push({ runs: [], header: false, col: ci, colSpan: 1, rowSpan: 1 });
+      }
+      const below = held.map(n => Math.max(0, n - 1));
+      cells.forEach(c => { for (let k = 0; k < c.colSpan && c.col + k < b.cols; k++) below[c.col + k] = c.rowSpan - 1; });
+      held = below;
+      return out;
+    });
+  }
+
+  // ---------- Characters the PDF export cannot draw ----------
+  // The PDF standard fonts encode Windows-1252 and nothing else, and the
+  // bundled Inter, Lora and JetBrains Mono are Latin subsets. Anything else
+  // (Cyrillic, Greek, Chinese…) went into the file as garbage, unsaid.
+  const WINANSI = new Set();
+  for (let c = 0; c <= 0xFF; c++) WINANSI.add(c);
+  for (const c of [0x20AC, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x017D,
+    0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x017E, 0x0178]) WINANSI.add(c);
+  let subsets = null;   // 'Family|style' -> the code points the embedded font has a glyph for
+  function embeddedCoverage() {
+    if (subsets) return subsets;
+    subsets = {};
+    const ttf = (typeof window !== 'undefined' && window.EMBEDDED_TTF) || {};
+    for (const key of Object.keys(ttf)) {
+      try { subsets[key] = cmapCodePoints(ttf[key]); } catch (e) { subsets[key] = null; }
+    }
+    return subsets;
+  }
+  // The code points a TrueType font has a glyph for, read from its character
+  // map (formats 4 and 12, which is what the bundled subsets carry).
+  function cmapCodePoints(b64) {
+    const bin = atob(b64), u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const u16 = (o) => (u8[o] << 8) | u8[o + 1];
+    const u32 = (o) => u8[o] * 0x1000000 + (u8[o + 1] << 16) + u16(o + 2);
+    let cmap = -1;
+    for (let i = 0, n = u16(4); i < n && cmap < 0; i++) {
+      const rec = 12 + i * 16;
+      if (String.fromCharCode(u8[rec], u8[rec + 1], u8[rec + 2], u8[rec + 3]) === 'cmap') cmap = u32(rec + 8);
+    }
+    const out = new Set();
+    if (cmap < 0) return out;
+    for (let i = 0, n = u16(cmap + 2); i < n; i++) {
+      const sub = cmap + u32(cmap + 8 + i * 8), format = u16(sub);
+      if (format === 4) {
+        const segX2 = u16(sub + 6), seg = segX2 / 2;
+        const ends = sub + 14, starts = ends + segX2 + 2, deltas = starts + segX2, ranges = deltas + segX2;
+        for (let s = 0; s < seg; s++) {
+          const start = u16(starts + s * 2), delta = u16(deltas + s * 2), ro = u16(ranges + s * 2);
+          const end = Math.min(u16(ends + s * 2), start + 0x10000);
+          for (let c = start; c <= end; c++) {
+            const glyph = ro === 0 ? c + delta : u16(ranges + s * 2 + ro + (c - start) * 2);
+            if ((glyph & 0xFFFF) !== 0) out.add(c);
+          }
+        }
+      } else if (format === 12) {
+        for (let g = 0, n = u32(sub + 12); g < n; g++) {
+          const at = sub + 16 + g * 12;
+          for (let c = u32(at), end = Math.min(u32(at + 4), c + 0x10000); c <= end; c++) if (u32(at + 8)) out.add(c);
+        }
+      }
+    }
+    return out;
+  }
+  // The characters of a document that the font the PDF export would use for
+  // them cannot draw. Empty when everything can be exported.
+  function unsupportedText(blocks, page = {}) {
+    const bad = new Map();
+    const check = (text, family, bold, italic) => {
+      const font = PdfFonts.pick(family || null, !!bold, !!italic);
+      const set = embeddedCoverage()[font.family + '|' + font.style];
+      for (const ch of String(text || '')) {
+        if (/\s/.test(ch)) continue;
+        const code = ch.codePointAt(0);
+        const ok = font.family === 'helvetica' || font.family === 'times' || font.family === 'courier'
+          ? WINANSI.has(code) : set ? set.has(code) : true;   // a font nothing is known of: do not claim anything
+        if (!ok) bad.set(ch, (bad.get(ch) || 0) + 1);
+      }
+    };
+    const checkRuns = (runs, family) => runs.forEach(r => { if (r.text != null) check(r.text, family || r.font, r.bold, r.italic); });
+    for (const b of blocks) {
+      if (b.type === 'pre') check(b.text, 'JetBrains Mono', false, false);
+      else if (b.type === 'table') b.rows.forEach(row => row.forEach(c => checkRuns(c.runs)));
+      else checkRuns(b.runs || []);
+    }
+    check(headerText(page.header || '', page), null, false, false);
+    check(headerText(page.footer || '', page), null, false, false);
+    return [...bad.keys()];
+  }
+
   // ---------- .docx ----------
   // page: { header, footer, title, date } — optional running header/footer.
-  async function toDocx(root, page = {}) {
+  // data: blocks collected from the document beforehand (see collect), when
+  // the caller had to read it before anything could change.
+  async function toDocx(root, page = {}, data = null) {
     const D = window.docx;
-    const { blocks } = collect(root);
+    const { blocks } = data || collect(root);
     const ALIGN = {
       center: D.AlignmentType.CENTER, right: D.AlignmentType.RIGHT,
       justify: D.AlignmentType.JUSTIFIED || D.AlignmentType.BOTH,
@@ -305,14 +425,14 @@ const DocExport = (() => {
       } else if (b.type === 'hr') {
         children.push(new D.Paragraph({ border: { bottom: { color: '999999', space: 1, style: D.BorderStyle.SINGLE, size: 6 } } }));
       } else if (b.type === 'table') {
-        const cols = Math.max(...b.rows.map(r => r.length));
         children.push(new D.Table({
           width: { size: 100, type: D.WidthType.PERCENTAGE },
-          rows: b.rows.map(r => new D.TableRow({
-            children: Array.from({ length: cols }, (_, ci) => {
-              const c = r[ci] || { runs: [], header: false };
-              return new D.TableCell({ children: [new D.Paragraph({ children: runs(c.runs, c.header ? { bold: true } : {}) })] });
-            }),
+          // A merged cell spans columns or rows in Word as it does here. It
+          // used to come out as one cell, the rest of its row pushed aside.
+          rows: tableRows(b).map(cells => new D.TableRow({
+            children: cells.map(c => new D.TableCell(Object.assign({
+              children: [new D.Paragraph({ children: runs(c.runs, c.header ? { bold: true } : {}) })],
+            }, c.colSpan > 1 ? { columnSpan: c.colSpan } : null, c.rowSpan > 1 ? { rowSpan: c.rowSpan } : null))),
           })),
         }));
         children.push(new D.Paragraph({ children: [] }));
@@ -340,11 +460,12 @@ const DocExport = (() => {
   }
 
   // ---------- .pdf ----------
-  async function toPdf(root, page = {}) {
+  // data: see toDocx.
+  async function toPdf(root, page = {}, data = null) {
     const { jsPDF } = window.jspdf;
     const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
     PdfFonts.register(pdf);
-    const { blocks, defaults } = collect(root);
+    const { blocks, defaults } = data || collect(root);
     const pageW = pdf.internal.pageSize.getWidth();
     const pageH = pdf.internal.pageSize.getHeight();
     const margin = 56;
@@ -465,24 +586,20 @@ const DocExport = (() => {
       y += gapAfter;
     }
 
-    function table(rows) {
-      const cols = Math.max(...rows.map(r => r.length));
-      const colW = maxW / cols;
+    function table(b) {
+      const colW = maxW / b.cols;
       const pad = 4;
-      for (const r of rows) {
-        const cells = Array.from({ length: cols }, (_, ci) => {
-          const c = r[ci] || { runs: [], header: false };
-          return breakLines(c.runs, colW - pad * 2, c.header ? { bold: true } : {});
-        });
-        const rowH = Math.max(...cells.map(ls => ls.reduce((s, l) => s + l.h, 0))) + pad * 2;
+      for (const cells of tableRows(b)) {
+        const boxes = cells.map(c => ({ c, w: c.colSpan * colW, lines: breakLines(c.runs, c.colSpan * colW - pad * 2, c.header ? { bold: true } : {}) }));
+        const rowH = Math.max(...boxes.map(bx => bx.lines.reduce((s, l) => s + l.h, 0))) + pad * 2;
         ensureSpace(rowH);
         pdf.setDrawColor(140, 140, 140);
         pdf.setLineWidth(0.5);
-        cells.forEach((ls, ci) => {
-          const cx = margin + ci * colW;
-          pdf.rect(cx, y, colW, rowH);
+        boxes.forEach(bx => {
+          const cx = margin + bx.c.col * colW;
+          pdf.rect(cx, y, bx.w, rowH);
           let cy = y + pad;
-          for (const l of ls) { drawLine(l, cx + pad, cy, colW - pad * 2, 'left'); cy += l.h; }
+          for (const l of bx.lines) { drawLine(l, cx + pad, cy, bx.w - pad * 2, 'left'); cy += l.h; }
         });
         y += rowH;
       }
@@ -514,7 +631,7 @@ const DocExport = (() => {
         pdf.line(margin, y + 5, pageW - margin, y + 5);
         y += 12;
       } else if (b.type === 'table') {
-        table(b.rows);
+        table(b);
       }
     }
     // Running header/footer, drawn once the page count is known.
@@ -533,7 +650,7 @@ const DocExport = (() => {
     return new Uint8Array(pdf.output('arraybuffer'));
   }
 
-  return { toDocx, toPdf, collect, parseColor, hex, headerParts, headerText };
+  return { toDocx, toPdf, collect, parseColor, hex, headerParts, headerText, unsupportedText, tableRows, cmapCodePoints };
 })();
 
 if (typeof module !== 'undefined' && module.exports) module.exports = DocExport;

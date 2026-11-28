@@ -96,7 +96,7 @@ const Impress = (() => {
   // inject markup.)
   const KINDS = new Set(['text', 'rect', 'ellipse', 'image']);
   const MAX_NOTES = 20000;   // characters of speaker notes kept per slide
-  const IMG_URL = /^data:image\/(png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=\s]*$/;
+  const IMG_URL = /^data:image\/(png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]*$/;
   function normalizeSlides(list) {
     if (!Array.isArray(list)) return [];
     return list.filter(sl => sl && typeof sl === 'object').map(sl => Object.assign({
@@ -187,9 +187,11 @@ const Impress = (() => {
     const key = 'impress:' + id;
     if (!d.historyReady) {
       History.reset(key);
+      // The restore also runs for the other direction of an undo or redo (see
+      // History), so it is a change like any other and is autosaved like one.
       History.registerCurrentSnapshot(key,
         () => ({ slides: Util.deepClone(slides), current, selected }),
-        (s) => { slides = s.slides; current = s.current; selected = s.selected; renderSlideList(); renderCanvas(); });
+        (s) => { slides = s.slides; current = s.current; selected = s.selected; renderSlideList(); renderCanvas(); markDirty(); });
       d.historyReady = true;
     }
     renderSlideList();
@@ -339,7 +341,7 @@ const Impress = (() => {
     const bg = document.createElement('input');
     bg.type = 'color'; bg.value = '#ffffff'; bg.title = 'Slide background';
     bg.style.width = '34px'; bg.style.height = '30px'; bg.style.padding = '0'; bg.style.border = '1px solid var(--border)'; bg.style.borderRadius = '6px';
-    bg.onchange = () => { slides[current].bg = bg.value; renderCanvas(); renderSlideList(); markDirty(); };
+    bg.onchange = () => { snapshot(); slides[current].bg = bg.value; renderCanvas(); renderSlideList(); markDirty(); };
     tb.appendChild(bg);
     tb.appendChild(sep());
     tb.appendChild(btn('▶ Present', startPresent, 'Present (Esc to exit)', true));
@@ -391,10 +393,15 @@ const Impress = (() => {
       d.style.fontSize = Math.max(4, (el.fontSize || 18) / 6) + 'px';
       d.style.padding = '0 2px'; d.style.overflow = 'hidden'; d.style.whiteSpace = 'pre-wrap';
       d.textContent = el.text || '';
-    } else if (el.kind === 'rect') {
-      d.style.background = el.fill || '#4a90e2'; d.style.border = '1px solid rgba(0,0,0,.1)';
-    } else if (el.kind === 'ellipse') {
-      d.style.background = el.fill || '#4a90e2'; d.style.borderRadius = '50%';
+    } else if (el.kind === 'rect' || el.kind === 'ellipse') {
+      d.style.background = el.fill || '#4a90e2';
+      if (el.kind === 'ellipse') d.style.borderRadius = '50%'; else d.style.border = '1px solid rgba(0,0,0,.1)';
+      if (el.text) {
+        d.style.display = 'flex'; d.style.alignItems = 'center'; d.style.justifyContent = 'center';
+        d.style.overflow = 'hidden'; d.style.color = el.color || '#222';
+        d.style.fontSize = Math.max(4, (el.fontSize || 18) / 6) + 'px';
+        d.textContent = el.text;
+      }
     } else if (el.kind === 'image' && el.dataUrl) {
       d.style.background = `url(${el.dataUrl}) center/cover`;
     }
@@ -402,14 +409,21 @@ const Impress = (() => {
   }
 
   // ---------- Canvas ----------
+  // The slide is laid out on a 960 x 540 grid (SLIDE_W points wide, one grid
+  // unit per point) and font sizes are in points. The slide is as wide as it
+  // happens to be on the canvas, in Present mode and on paper, so text is
+  // scaled to match: a fixed pixel size was right in only one of them.
+  const fontPx = (el, scale) => ((el.fontSize || 18) * scale).toFixed(2) + 'px';
+
   function renderCanvas() {
     const c = $('impCanvas');
     c.innerHTML = '';
     const slide = slides[current];
     syncSelection();
     c.style.background = slide.bg || '#ffffff';
+    const scale = c.clientWidth / SLIDE_W || 1;
     slide.elements.forEach(el => {
-      const node = makeElementNode(el);
+      const node = makeElementNode(el, scale);
       c.appendChild(node);
     });
     const notes = $('impNotes');
@@ -489,12 +503,12 @@ const Impress = (() => {
     renderCanvas(); renderSlideList(); markDirty();
   }
 
-  function makeElementNode(el) {
+  function makeElementNode(el, scale = 1) {
     const node = document.createElement('div');
     node.className = 'imp-el' + (selectedIds.has(el.id) ? ' selected' : '');
     node.dataset.id = el.id;
     node.setAttribute('role', 'img');
-    node.setAttribute('aria-label', (el.kind === 'text' ? 'Text: ' + String(el.text || '').slice(0, 80)
+    node.setAttribute('aria-label', (el.kind === 'text' || el.text ? 'Text: ' + String(el.text || '').slice(0, 80)
       : el.kind === 'rect' ? 'Rectangle' : el.kind === 'ellipse' ? 'Ellipse' : 'Image') +
       (selectedIds.has(el.id) ? ', selected' : ''));
     node.style.left = el.x + '%';
@@ -507,7 +521,7 @@ const Impress = (() => {
       node.style.fontWeight = el.bold ? '700' : '400';
       node.style.fontStyle = el.italic ? 'italic' : '';
       node.style.fontFamily = el.fontFamily || '';
-      node.style.fontSize = (el.fontSize || 18) + 'px';
+      node.style.fontSize = fontPx(el, scale);
       node.style.textAlign = el.align || 'left';
       node.style.display = 'flex';
       node.style.alignItems = 'center';
@@ -516,13 +530,25 @@ const Impress = (() => {
       node.style.overflow = 'hidden';
       node.textContent = el.text || '';
       node.title = 'Double-click to edit text';
-    } else if (el.kind === 'rect') {
+    } else if (el.kind === 'rect' || el.kind === 'ellipse') {
       node.classList.add('imp-shape');
       node.style.background = el.fill || '#4a90e2';
-    } else if (el.kind === 'ellipse') {
-      node.classList.add('imp-shape');
-      node.style.background = el.fill || '#4a90e2';
-      node.style.borderRadius = '50%';
+      if (el.kind === 'ellipse') node.style.borderRadius = '50%';
+      // A filled shape that carries text (a labelled box from a .pptx). It was
+      // imported but never drawn, so the label was invisible and unsaved.
+      if (el.text) {
+        node.style.display = 'flex'; node.style.alignItems = 'center';
+        node.style.justifyContent = el.align === 'center' ? 'center' : el.align === 'right' ? 'flex-end' : 'flex-start';
+        node.style.color = el.color || '#222';
+        node.style.fontWeight = el.bold ? '700' : '400';
+        node.style.fontStyle = el.italic ? 'italic' : '';
+        node.style.fontFamily = el.fontFamily || '';
+        node.style.fontSize = fontPx(el, scale);
+        node.style.whiteSpace = 'pre-wrap';
+        node.style.overflow = 'hidden';
+        node.textContent = el.text;
+        node.title = 'Double-click to edit text';
+      }
     } else if (el.kind === 'image') {
       node.classList.add('imp-image');
       if (el.dataUrl) node.style.background = `url(${el.dataUrl}) center/cover`;
@@ -539,6 +565,9 @@ const Impress = (() => {
   function wireCanvas() {
     const c = $('impCanvas');
     let drag = null;
+    // Text is drawn at the canvas's scale: repaint when the canvas changes size.
+    // (The observer reports once at once, before the first deck is loaded.)
+    if (window.ResizeObserver) new ResizeObserver(() => { if (!drag && slides[current]) renderCanvas(); }).observe(c);
 
     c.addEventListener('mousedown', (e) => {
       const elNode = e.target.closest('.imp-el');
@@ -612,7 +641,7 @@ const Impress = (() => {
       if (!elNode) return;
       const el = slides[current].elements.find(x => x.id === elNode.dataset.id);
       if (!el) return;
-      if (el.kind === 'text') editText(el);
+      if (el.kind === 'text' || el.text) editText(el);
     });
 
     // Keyboard: delete selected, arrow keys nudge
@@ -638,7 +667,7 @@ const Impress = (() => {
       if (mod && !e.altKey && (e.key === ']' || e.key === '}')) { e.preventDefault(); reorderSelected(e.shiftKey ? 'front' : 'forward'); return; }
       if (mod && !e.altKey && (e.key === '[' || e.key === '{')) { e.preventDefault(); reorderSelected(e.shiftKey ? 'back' : 'backward'); return; }
       if (e.key === 'Escape') { selected = null; renderCanvas(); return; }
-      if (e.key === 'Enter' && el.kind === 'text') { e.preventDefault(); editText(el); return; }
+      if (e.key === 'Enter' && (el.kind === 'text' || el.text)) { e.preventDefault(); editText(el); return; }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         deleteSelected();
@@ -898,19 +927,23 @@ const Impress = (() => {
       for (const s of newSlides) {
         for (const el of (s.elements || [])) {
           if (el.kind === 'image' && el._imgTarget) {
-            try {
-              const imgFile = zip.file(el._imgTarget);
-              if (imgFile) {
-                const bytes = new Uint8Array(await imgFile.async('uint8array'));
-                const ext = (el._imgTarget.split('.').pop() || 'png').toLowerCase();
-                el.dataUrl = Util.bytesToBase64(bytes, 'image.' + ext);
-              }
-            } catch (e) { /* skip unreadable image */ }
+            // Only formats the browser can draw. Metafiles (EMF, WMF) and TIFF
+            // cannot be shown here; such a picture is counted as skipped below
+            // rather than left as an empty frame.
+            const ext = (el._imgTarget.split('.').pop() || '').toLowerCase();
+            if (/^(png|jpe?g|gif|webp|bmp)$/.test(ext)) {
+              try {
+                const imgFile = zip.file(el._imgTarget);
+                if (imgFile) el.dataUrl = Util.bytesToBase64(new Uint8Array(await imgFile.async('uint8array')), 'image.' + ext);
+              } catch (e) { /* unreadable: skipped below */ }
+            }
+            if (!el.dataUrl) el._unsupported = true;
             delete el._imgTarget;
           }
         }
       }
       const skipped = newSlides.reduce((n, s) => n + (s.elements || []).filter(e => e._unsupported).length, 0);
+      for (const s of newSlides) s.elements = s.elements.filter(e => !e._unsupported);
       openIntoDeck(f.name.replace(/\.[^.]+$/, ''), newSlides);
       UI.toast(`Imported ${newSlides.length} slide${newSlides.length === 1 ? '' : 's'}${skipped ? ` (${skipped} item${skipped===1?'':'s'} skipped)` : ''}`, 'success');
     } catch (e) {
@@ -957,10 +990,14 @@ const Impress = (() => {
     const bgClrEl = find(doc.documentElement, ['cSld','bg','bgPr','solidFill','srgbClr']);
     if (bgClrEl) slide.bg = '#' + attr(bgClrEl, 'val');
 
-    // Shapes: every p:sp and p:pic in the spTree
+    // Shapes and pictures in the order they are stacked in the file. (Collecting
+    // them separately put every picture above every shape.)
     const spTree = find(doc.documentElement, ['cSld','spTree']);
     if (!spTree) return slide;
-    for (const sp of findAll(spTree, 'sp').concat(findAll(spTree, 'pic'))) {
+    const items = [];
+    const stack = (n) => { for (const c of n.children) { if (c.localName === 'sp' || c.localName === 'pic') items.push(c); stack(c); } };
+    stack(spTree);
+    for (const sp of items) {
       const el = parseShape(sp, find, findAll, attr, rels, zip);
       if (el) slide.elements.push(el);
     }
@@ -979,10 +1016,13 @@ const Impress = (() => {
     const xp = x / EMU_W * 100, yp = y / EMU_H * 100;
     const wp = cx / EMU_W * 100, hp = cy / EMU_H * 100;
 
-    // Image (p:pic): resolve via blip embed relationship
+    // Image (p:pic): resolve via the blip's relationship. The reference is
+    // r:embed. Asking for a plain "embed" matched nothing, so every picture in
+    // every .pptx was dropped. (A writer may use another prefix for the
+    // relationships namespace: look it up by namespace as well.)
     if (isPic) {
       const blip = find(sp, ['blipFill','blip']);
-      const embed = blip ? attr(blip, 'embed') : null;
+      const embed = blip ? (blip.getAttribute('r:embed') || blip.getAttributeNS(blip.lookupNamespaceURI('r'), 'embed') || blip.getAttribute('embed')) : null;
       if (embed && rels[embed]) {
         const target = rels[embed].replace(/^\.\.\//, 'ppt/');
         const imgFile = zip.file(target);
@@ -1128,7 +1168,8 @@ const Impress = (() => {
       const s = slides[idx];
       slideEl.style.background = s.bg || '#fff';
       slideEl.innerHTML = '';
-      s.elements.forEach(el => slideEl.appendChild(presentEl(el)));
+      const scale = slideEl.clientWidth / SLIDE_W || 1;
+      s.elements.forEach(el => slideEl.appendChild(presentEl(el, scale)));
       countEl.textContent = (idx + 1) + ' / ' + slides.length;
       notesEl.textContent = s.notes || '(No notes for this slide)';
       notesEl.classList.toggle('hidden', !showNotes);
@@ -1150,30 +1191,46 @@ const Impress = (() => {
       else if (e.key === 'Escape') close();
     }
     document.addEventListener('keydown', onKey);
+    // The slide changes size when the browser goes fullscreen (and back).
+    window.addEventListener('resize', show);
     function close() {
       document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', show);
       overlay.remove();
       if (overlay.requestFullscreen && document.fullscreenElement) document.exitFullscreen().catch(()=>{});
     }
     show();
     if (overlay.requestFullscreen) overlay.requestFullscreen().catch(()=>{});
   }
-  function presentEl(el) {
+  // scale: how wide the slide is here, relative to the 960-unit design grid
+  // (see fontPx). It is 1 on paper, where the slide is printed 960 pixels wide.
+  function presentEl(el, scale = 1) {
     const d = document.createElement('div');
     d.style.cssText = `position:absolute;left:${el.x}%;top:${el.y}%;width:${el.w}%;height:${el.h}%;`;
+    const pad = (8 * scale).toFixed(2) + 'px';
     if (el.kind === 'text') {
       d.style.display = 'flex'; d.style.alignItems = 'center';
       d.style.justifyContent = el.align === 'center' ? 'center' : el.align === 'right' ? 'flex-end' : 'flex-start';
       d.style.color = el.color || '#000'; d.style.fontWeight = el.bold ? '700' : '400';
       d.style.fontStyle = el.italic ? 'italic' : '';
       d.style.fontFamily = el.fontFamily || '';
-      d.style.fontSize = ((el.fontSize || 18) * 2) + 'px';
-      d.style.whiteSpace = 'pre-wrap'; d.style.padding = '0 8px';
+      d.style.fontSize = fontPx(el, scale);
+      d.style.whiteSpace = 'pre-wrap'; d.style.padding = '0 ' + pad;
       d.textContent = el.text || '';
-    } else if (el.kind === 'rect') {
+    } else if (el.kind === 'rect' || el.kind === 'ellipse') {
       d.style.background = el.fill || '#4a90e2';
-    } else if (el.kind === 'ellipse') {
-      d.style.background = el.fill || '#4a90e2'; d.style.borderRadius = '50%';
+      if (el.kind === 'ellipse') d.style.borderRadius = '50%';
+      // The label of a filled shape, as on the canvas.
+      if (el.text) {
+        d.style.display = 'flex'; d.style.alignItems = 'center';
+        d.style.justifyContent = el.align === 'center' ? 'center' : el.align === 'right' ? 'flex-end' : 'flex-start';
+        d.style.color = el.color || '#222'; d.style.fontWeight = el.bold ? '700' : '400';
+        d.style.fontStyle = el.italic ? 'italic' : '';
+        d.style.fontFamily = el.fontFamily || '';
+        d.style.fontSize = fontPx(el, scale);
+        d.style.whiteSpace = 'pre-wrap'; d.style.overflow = 'hidden'; d.style.padding = '0 ' + pad;
+        d.textContent = el.text;
+      }
     } else if (el.kind === 'image' && el.dataUrl) {
       d.style.background = `url(${el.dataUrl}) center/cover`;
     }
@@ -1286,12 +1343,18 @@ const Impress = (() => {
             });
             if (el.fontFamily) opts.fontFace = el.fontFamily;
             slide.addText(el.text || '', opts);
-          } else if (el.kind === 'rect') {
+          } else if (el.kind === 'rect' || el.kind === 'ellipse') {
+            const shape = el.kind === 'ellipse' ? p.ShapeType.ellipse : p.ShapeType.rect;
             Object.assign(opts, { fill: { color: hexNo(el.fill || '#4a90e2') }, line: { color: hexNo(el.fill || '#4a90e2') } });
-            slide.addShape(p.ShapeType.rect, opts);
-          } else if (el.kind === 'ellipse') {
-            Object.assign(opts, { fill: { color: hexNo(el.fill || '#4a90e2') }, line: { color: hexNo(el.fill || '#4a90e2') } });
-            slide.addShape(p.ShapeType.ellipse, opts);
+            if (el.text) {
+              // A labelled shape: text and fill as one object, as PowerPoint keeps it.
+              slide.addText(el.text, Object.assign(opts, {
+                shape, fontSize: el.fontSize || 18, bold: !!el.bold, italic: !!el.italic,
+                color: hexNo(el.color || '#222222'), align: el.align || 'left', valign: 'middle', margin: 0,
+              }));
+            } else {
+              slide.addShape(shape, opts);
+            }
           } else if (el.kind === 'image' && el.dataUrl) {
             try { slide.addImage({ data: el.dataUrl, ...opts }); } catch (e) { /* ignore */ }
           }
@@ -1316,23 +1379,26 @@ const Impress = (() => {
         // background
         pdf.setFillColor(...hexToRgb(s.bg || '#ffffff'));
         pdf.rect(0, 0, SLIDE_W, SLIDE_H, 'F');
+        // Text of a text box, or the label of a filled shape.
+        const drawText = (el, x, y, w, h) => {
+          pdf.setFontSize(el.fontSize || 18);
+          const { family, style } = PdfFonts.pick(el.fontFamily || null, !!el.bold, !!el.italic);
+          pdf.setFont(family, style);
+          pdf.setTextColor(...hexToRgb(el.color || '#000000'));
+          const lines = pdf.splitTextToSize(el.text || '', w);
+          // vertical centering-ish
+          pdf.text(lines, el.align === 'center' ? x + w/2 : el.align === 'right' ? x + w : x,
+                   y + h/2, { align: el.align === 'center' ? 'center' : el.align === 'right' ? 'right' : 'left', baseline: 'middle' });
+        };
         for (const el of s.elements) {
           const x = el.x/100*SLIDE_W, y = el.y/100*SLIDE_H, w = el.w/100*SLIDE_W, h = el.h/100*SLIDE_H;
           if (el.kind === 'text') {
-            pdf.setFontSize(el.fontSize || 18);
-            const { family, style } = PdfFonts.pick(el.fontFamily || null, !!el.bold, !!el.italic);
-            pdf.setFont(family, style);
-            pdf.setTextColor(...hexToRgb(el.color || '#000000'));
-            const lines = pdf.splitTextToSize(el.text || '', w);
-            // vertical centering-ish
-            pdf.text(lines, el.align === 'center' ? x + w/2 : el.align === 'right' ? x + w : x,
-                     y + h/2, { align: el.align === 'center' ? 'center' : el.align === 'right' ? 'right' : 'left', baseline: 'middle' });
-          } else if (el.kind === 'rect') {
+            drawText(el, x, y, w, h);
+          } else if (el.kind === 'rect' || el.kind === 'ellipse') {
             pdf.setFillColor(...hexToRgb(el.fill || '#4a90e2'));
-            pdf.rect(x, y, w, h, 'F');
-          } else if (el.kind === 'ellipse') {
-            pdf.setFillColor(...hexToRgb(el.fill || '#4a90e2'));
-            pdf.ellipse(x + w/2, y + h/2, w/2, h/2, 'F');
+            if (el.kind === 'ellipse') pdf.ellipse(x + w/2, y + h/2, w/2, h/2, 'F');
+            else pdf.rect(x, y, w, h, 'F');
+            if (el.text) drawText(el, x, y, w, h);
           } else if (el.kind === 'image' && el.dataUrl) {
             try {
               const fmt = el.dataUrl.indexOf('image/png') >= 0 ? 'PNG' : 'JPEG';
@@ -1367,6 +1433,9 @@ const Impress = (() => {
     History.snapshot(deckKey(), snap, (s) => {
       slides = s.slides; current = s.current; selected = s.selected;
       renderSlideList(); renderCanvas();
+      // An undo is a change like any other. Without this it was never
+      // autosaved, and the undone edit was back after a restart.
+      markDirty();
     });
   }
   function doUndo() { History.undo(deckKey()); }
@@ -1388,13 +1457,16 @@ const Impress = (() => {
         slides: d.id === activeDeckId ? slides : d.slides,
         current: d.id === activeDeckId ? current : d.current,
       }));
-      await Storage.save('impress:decks', { decks: dumpDecks, active: activeDeckId });
+      // false: saving is paused in this window (PocketOffice is open in another one).
+      if (await Storage.save('impress:decks', { decks: dumpDecks, active: activeDeckId }) === false) return;
       dirty = false;
     } catch (e) { /* ignore */ }
   }
-  // Page is being hidden/closed: write any pending autosave now.
-  function flush() {
-    if (autosaveTimer) autosaveNow();
+  // Page is being hidden or closed: write any pending autosave now. With
+  // `force` it saves even with none pending (the shell asks for that when this
+  // window becomes the one that saves).
+  function flush(force) {
+    if (force || autosaveTimer) autosaveNow();
   }
 
   function onActivate() {

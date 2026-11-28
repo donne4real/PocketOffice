@@ -61,6 +61,12 @@ IT clean-up can erase. Click **🛟** (top right) to save everything from every
 tool into one `.zip`, with ordinary copies of each document inside, and to
 restore from it later. PocketOffice also warns you if autosave stops working.
 
+**PocketOffice open twice?** Each window keeps its own copy of every open
+document, so two windows saving at once would overwrite each other's work. If
+PocketOffice is already open in another window of the same browser, the
+second window shows a notice and pauses autosave there. When the other
+window is closed, it asks which of the two sets of documents to keep.
+
 ## Offline use of the hosted copy
 
 The [live demo](https://donne4real.github.io/PocketOffice/) saves itself on
@@ -111,15 +117,17 @@ overwriting the original (use Save As… to keep it untouched).
 
 Just open **[donne4real.github.io/PocketOffice](https://donne4real.github.io/PocketOffice/)**.
 
-> Note: the hosted version needs internet to load the page, and to load each
-> tool's libraries the first time you use that tool. Your documents are
-> processed locally in your browser either way.
+> Note: the hosted version needs internet for its first visit only. It then
+> saves itself on your device — every library included — and works without
+> internet from then on. Your documents are processed locally in your browser
+> either way.
 
 ### Optional — add "Open with PocketOffice" to the right-click menu (Windows)
 
 Run `install-context-menu.bat` once as Administrator. After that, you can
 right-click any `.html` file and choose **Open with PocketOffice**. To
-remove, run `uninstall-context-menu.bat`.
+remove, run `uninstall-context-menu.bat`. (This starts PocketOffice; it does
+not load the file into it — use **Open…** in Writer for that.)
 
 ## Keyboard shortcuts
 

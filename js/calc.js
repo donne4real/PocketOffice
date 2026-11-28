@@ -37,6 +37,7 @@ const Calc = (() => {
   let dragSelecting = false;
   let clip = null;              // last copy/cut made here: { text, rows, c1, r1, cut }
   const rowHeads = [];          // row-number elements, by row index
+  const rowEls = [];            // the row elements that hold each row's head and cells
   let hiddenRows = new Set();   // rows hidden by the active sheet's filter
 
   const $ = (id) => document.getElementById(id);
@@ -49,6 +50,8 @@ const Calc = (() => {
 
   // ---------- Formula engine (js/formula.js) ----------
   const { colName, colIndex, keyOf, parseAddr, formatNumber } = Formula;
+  // A range in a formula ends at the edge of the sheet (see formula.js).
+  Formula.setGridSize(ROWS, COLS);
 
   // Recompute every formula on the active sheet in one memoized pass.
   function recalcAll() {
@@ -84,6 +87,8 @@ const Calc = (() => {
 
   // ---------- DOM grid ----------
   const ROW_CHUNK = 100;
+  const ROW_H = 26;          // pixel height of a row (css/app.css, .calc-cell)
+  const SCROLL_AHEAD = 15;   // rows kept built below the window while scrolling
   let renderedRows = 0;
   let gridBody = null;
   const cellEls = new Map();    // address -> cell element (rendered rows only)
@@ -126,18 +131,24 @@ const Calc = (() => {
     gridBody = scrollBody;
     ensureRows(INITIAL_ROWS);
 
-    // Mouse (click, drag-select, row headers) + keyboard + clipboard handlers
+    // Mouse (click, drag-select, row headers) and double-click handlers
     scrollBody.addEventListener('mousedown', onCellMouseDown);
     scrollBody.addEventListener('mouseover', onCellMouseOver);
     scrollBody.addEventListener('click', onCellClick);
-    scrollBody.addEventListener('copy', (e) => onCopy(e, false));
-    scrollBody.addEventListener('cut', (e) => onCopy(e, true));
-    scrollBody.addEventListener('paste', onPaste);
     scrollBody.addEventListener('dblclick', onCellDblClick);
-    scrollBody.addEventListener('keydown', onCellKey);
-    // Grow the grid when the user nears the bottom.
+    // Keyboard and clipboard events go to whatever has focus: a cell after a
+    // click, or the scroll container itself, which Tab reaches (a browser
+    // makes a scroller with no focusable content a tab stop). They are
+    // handled on the container, so the grid works without a mouse.
+    wrap.addEventListener('keydown', onCellKey);
+    wrap.addEventListener('copy', (e) => onCopy(e, false));
+    wrap.addEventListener('cut', (e) => onCopy(e, true));
+    wrap.addEventListener('paste', onPaste);
+    // Grow the grid as the user scrolls down: the rows the window shows plus a
+    // little ahead. It used to add ROW_CHUNK rows, 10,000 cells, on every step
+    // near the bottom, which froze the page for about half a second each time.
     wrap.addEventListener('scroll', () => {
-      if (wrap.scrollTop + wrap.clientHeight > wrap.scrollHeight - 600) ensureRows(renderedRows + ROW_CHUNK);
+      ensureRows(Math.ceil((wrap.scrollTop + wrap.clientHeight) / ROW_H) + SCROLL_AHEAD);
     });
 
     // Floating chart overlay layer (sits above the grid, scrolls with content).
@@ -160,13 +171,19 @@ const Calc = (() => {
     const from = renderedRows;
     const frag = document.createDocumentFragment();
     for (let r = from; r < n; r++) {
+      // One element per row, so that adding a row lays out that row only.
+      // With the cells as direct children of one grid, every added row laid
+      // out all 100,000 cells again.
+      const row = document.createElement('div');
+      row.className = 'calc-row';
+      row.setAttribute('role', 'row');
       const rowHead = document.createElement('div');
       rowHead.className = 'calc-rowhead';
       rowHead.textContent = r + 1;
       rowHead.setAttribute('role', 'rowheader');
       rowHead.dataset.row = r;
       rowHeads[r] = rowHead;
-      frag.appendChild(rowHead);
+      row.appendChild(rowHead);
       for (let c = 0; c < COLS; c++) {
         const cell = document.createElement('div');
         const addr = keyOf(c, r);
@@ -176,8 +193,10 @@ const Calc = (() => {
         cell.setAttribute('role', 'gridcell');
         cell.setAttribute('aria-label', addr);
         cellEls.set(addr, cell);
-        frag.appendChild(cell);
+        row.appendChild(cell);
       }
+      rowEls[r] = row;
+      frag.appendChild(row);
     }
     gridBody.appendChild(frag);
     renderedRows = n;
@@ -495,6 +514,9 @@ const Calc = (() => {
     if (bg) out.bg = bg;
     if (fg) out.fg = fg;
     if (typeof f.nf === 'string' && f.nf && f.nf.length <= 80 && !/^general$/i.test(f.nf)) out.nf = f.nf;
+    // Text whatever it looks like: set on cells a spreadsheet holds as text
+    // ("007", a long account number), so they do not turn into numbers here.
+    if (f.text === true) out.text = true;
     return Object.keys(out).length ? out : null;
   }
   function makeCell(raw, fmt) {
@@ -562,10 +584,21 @@ const Calc = (() => {
     const a = cellEls.get(keyOf(sel.c1, top)), b = cellEls.get(keyOf(sel.c2, bottom));
     if (!isMulti() || !a || !b || top > bottom) { selEl.style.display = 'none'; return; }
     selEl.style.display = 'block';
-    selEl.style.left = a.offsetLeft + 'px';
-    selEl.style.top = a.offsetTop + 'px';
-    selEl.style.width = (b.offsetLeft + b.offsetWidth - a.offsetLeft) + 'px';
-    selEl.style.height = (b.offsetTop + b.offsetHeight - a.offsetTop) + 'px';
+    const p = place(a), q = place(b);
+    selEl.style.left = p.left + 'px';
+    selEl.style.top = p.top + 'px';
+    selEl.style.width = (q.left + q.width - p.left) + 'px';
+    selEl.style.height = (q.top + q.height - p.top) + 'px';
+  }
+  // A cell's box inside the scroll container. The cell sits in its row, which
+  // is a containing block of its own (it sticks when the row is frozen), so
+  // the row's place is added to the cell's.
+  function place(cell) {
+    let left = cell.offsetLeft, top = cell.offsetTop;
+    for (let el = cell.offsetParent; el && el !== selEl.offsetParent; el = el.offsetParent) {
+      left += el.offsetLeft; top += el.offsetTop;
+    }
+    return { left, top, width: cell.offsetWidth, height: cell.offsetHeight };
   }
   // Status bar: range, and Sum / Average / Count like a desktop spreadsheet.
   function updateSelStatus() {
@@ -948,6 +981,7 @@ const Calc = (() => {
   function setRowHidden(r, hide) {
     if (!rowHeads[r]) return;
     rowHeads[r].classList.toggle('row-hidden', hide);
+    if (rowEls[r]) rowEls[r].classList.toggle('row-hidden', hide);
     for (let c = 0; c < COLS; c++) {
       const el = cellEls.get(keyOf(c, r));
       if (el) el.classList.toggle('row-hidden', hide);
@@ -1019,6 +1053,7 @@ const Calc = (() => {
     const sh = activeSheet();
     const on = !!(sh && sh.freeze);
     if (rowHeads[0]) rowHeads[0].classList.toggle('frozen', on);
+    if (rowEls[0]) rowEls[0].classList.toggle('frozen', on);   // the whole row sticks, see css/app.css
     for (let c = 0; c < COLS; c++) {
       const el = cellEls.get(keyOf(c, 0));
       if (el) el.classList.toggle('frozen', on);
@@ -1086,8 +1121,14 @@ const Calc = (() => {
     setActive(el.dataset.addr);
     startEdit();
   }
+  // These handlers sit on the scroll container (see buildGrid). A key typed
+  // in a chart panel's controls is not for the grid, and Tab on the container
+  // itself carries focus on, as it did before the grid could be reached with
+  // the keyboard. Elsewhere the target is a cell.
+  const fromGrid = (e) => e.target === e.currentTarget || (e.target.classList && e.target.classList.contains('calc-cell'));
   function onCellKey(e) {
-    if (editingCell) {
+    if (!fromGrid(e)) return;
+    if (e.key === 'Tab' && e.target === e.currentTarget) return;    if (editingCell) {
       // Movement keys while editing
       if (e.key === 'Enter') { e.preventDefault(); finishEdit(true); moveActive(0, 1); }
       else if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
@@ -1402,7 +1443,10 @@ const Calc = (() => {
         ],
       });
       await Libs.need('xlsx');
-      const wb = XLSX.read(f.bytes, { type: 'array', cellNF: true });
+      // sheetStubs: a formula cell with no saved result is a "stub" cell. Files
+      // from tools that do not calculate (the bundled sample is one) hold no
+      // other kind of formula cell, and all of them were skipped.
+      const wb = XLSX.read(f.bytes, { type: 'array', cellNF: true, sheetStubs: true });
       const names = wb.SheetNames.filter(n => wb.Sheets[n]);
       if (!names.length) { UI.toast('No sheets in file', 'warn'); return; }
       const base = f.name.replace(/\.[^.]+$/, '');
@@ -1411,7 +1455,7 @@ const Calc = (() => {
       let clipped = false;
       let firstId = null;
       for (const sn of names) {
-        const res = readWorksheet(wb.Sheets[sn]);
+        const res = readWorksheet(wb.Sheets[sn], !/\.csv$/i.test(f.name));
         clipped = clipped || res.clipped;
         const name = multi ? base + ' – ' + sn : base;
         const cur = activeSheet();
@@ -1436,7 +1480,10 @@ const Calc = (() => {
     }
   }
 
-  function readWorksheet(ws) {
+  // keepText: a cell the file holds as text stays text. A CSV file has no cell
+  // types (everything in it is text), so there the value is read the way it is
+  // when typed in.
+  function readWorksheet(ws, keepText) {
     const cells = Object.create(null);
     if (!ws['!ref']) return { cells, clipped: false };
     const range = XLSX.utils.decode_range(ws['!ref']);
@@ -1446,14 +1493,23 @@ const Calc = (() => {
         const addr = XLSX.utils.encode_cell({ r, c });
         const cell = ws[addr];
         if (cell == null) continue;
-        let raw;
-        if (cell.f) raw = '=' + cell.f;
-        else if (cell.t === 'n') raw = '' + cell.v;
-        else if (cell.t === 'b') raw = cell.v ? 'TRUE' : 'FALSE';
-        else raw = '' + (cell.w ?? cell.v ?? '');
+        // An empty "stub" cell (see sheetStubs in importFile) is not content.
+        if (cell.t === 'z' && !cell.f) continue;
+        let raw, fmt = null;
+        if (cell.f) {
+          raw = '=' + cell.f;
+          if (typeof cell.z === 'string') fmt = { nf: cell.z };
+        } else if (cell.t === 'n') {
+          raw = '' + cell.v;
+          if (typeof cell.z === 'string') fmt = { nf: cell.z };
+        } else if (cell.t === 'b') raw = cell.v ? 'TRUE' : 'FALSE';
+        else {
+          raw = '' + (cell.w ?? cell.v ?? '');
+          if (keepText && cell.t === 's') fmt = { text: true };
+        }
         // Number formats (dates, currency, percent…) come along; SheetJS CE
         // does not read fonts or fills.
-        if (raw !== '') cells[addr] = makeCell(raw, cell.t === 'n' && typeof cell.z === 'string' ? { nf: cell.z } : null);
+        if (raw !== '') cells[addr] = makeCell(raw, fmt);
       }
     }
     return { cells, clipped };
@@ -1604,6 +1660,10 @@ const Calc = (() => {
     $('calcFx').value = rawOf(activeCell);
     applyFilter();
     syncFormatBar();
+    // Undo and redo both restore through here. It is a change like any other:
+    // without this it was never autosaved, and the undone edit was back after
+    // a restart.
+    markDirty();
   }
   function snapshot() {
     History.snapshot(sheetKey(), captureCalcState(), restoreCalcState);
@@ -1635,13 +1695,16 @@ const Calc = (() => {
           activeCell: s.id === activeSheetId ? activeCell : s.activeCell,
         };
       });
-      await Storage.save('calc:sheets', { sheets: dumpSheets, active: activeSheetId });
+      // false: saving is paused in this window (PocketOffice is open in another one).
+      if (await Storage.save('calc:sheets', { sheets: dumpSheets, active: activeSheetId }) === false) return;
       dirty = false;
     } catch (e) { /* ignore */ }
   }
-  // Page is being hidden/closed: write any pending autosave now.
-  function flush() {
-    if (autosaveTimer) autosaveNow();
+  // Page is being hidden or closed: write any pending autosave now. With
+  // `force` it saves even with none pending (the shell asks for that when this
+  // window becomes the one that saves).
+  function flush(force) {
+    if (force || autosaveTimer) autosaveNow();
   }
 
   // ---------- Boot ----------

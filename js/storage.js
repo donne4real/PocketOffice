@@ -34,6 +34,153 @@ const Storage = (() => {
     try { window.dispatchEvent(new CustomEvent('po:storage-error', { detail: { name: e.name || 'Error', message: e.message || '' } })); } catch (err) { /* ignore */ }
   }
 
+  // ---- Save-on-close journal ----
+  // The shell saves pending changes when the page is hidden or closed, but an
+  // IndexedDB write started from pagehide does not finish before a real reload
+  // tears the page down, so the last keystrokes were lost. (A test that fakes
+  // the event keeps the page alive, which is why that check passed.) localStorage
+  // is written synchronously, so during a flush the record is journaled there
+  // first and load() replays it in preference to what is stored. File handles
+  // cannot be serialized to text: a replayed value takes them back from the
+  // stored record it replaces.
+  const JOURNAL_KEY = 'po:journal';
+  let flushing = false, flushTimer = null;
+  function beginFlush() {
+    flushing = true;
+    // Tools reach Storage.save in the same task, after awaits on promises only.
+    clearTimeout(flushTimer);
+    flushTimer = setTimeout(() => { flushing = false; }, 0);
+  }
+  function journalRead() {
+    try { const j = JSON.parse(localStorage.getItem(JOURNAL_KEY) || 'null'); return j && typeof j === 'object' ? j : {}; }
+    catch (e) { return {}; }
+  }
+  function journalPeek(key) { const e = journalRead()[key]; return e && e.value !== undefined ? e : null; }
+  function journalPut(key, value) {
+    try {
+      const j = journalRead();
+      j[key] = { t: Date.now(), value: JSON.parse(JSON.stringify(value)) };
+      localStorage.setItem(JOURNAL_KEY, JSON.stringify(j));
+    } catch (e) { /* full or blocked: the IndexedDB write still runs */ }
+  }
+  function journalDrop(key) {
+    try {
+      const j = journalRead();
+      if (!j[key]) return;
+      delete j[key];
+      if (Object.keys(j).length) localStorage.setItem(JOURNAL_KEY, JSON.stringify(j));
+      else localStorage.removeItem(JOURNAL_KEY);
+    } catch (e) { /* ignore */ }
+  }
+  function clearJournal() { try { localStorage.removeItem(JOURNAL_KEY); } catch (e) { /* ignore */ } }
+  function writePresence(live) {
+    try {
+      if (Object.keys(live).length) localStorage.setItem(PRESENCE_KEY, JSON.stringify(live));
+      else localStorage.removeItem(PRESENCE_KEY);
+    } catch (e) { /* ignore */ }
+  }
+  // File handles were dropped by the journal: put each one back where the
+  // stored record had it. Lists whose items carry ids are matched by id
+  // (tabs can be reordered or closed in between), other arrays by position.
+  function withHandles(fresh, stored) {
+    if (Array.isArray(fresh) && Array.isArray(stored)) {
+      const byId = stored.every(x => x && typeof x === 'object' && x.id != null)
+        ? new Map(stored.map(x => [x.id, x])) : null;
+      return fresh.map((x, i) => withHandles(x,
+        byId && x && typeof x === 'object' && x.id != null ? byId.get(x.id) : stored[i]));
+    }
+    if (fresh && typeof fresh === 'object' && stored && typeof stored === 'object') {
+      const out = {};
+      for (const k of Object.keys(fresh)) {
+        out[k] = k === 'handle'
+          ? ((stored.handle != null && typeof stored.handle === 'object') ? stored.handle : fresh[k])
+          : withHandles(fresh[k], stored[k]);
+      }
+      return out;
+    }
+    return fresh;
+  }
+
+  // ---- One window writes at a time ----
+  // Every tool saves its whole session as a single record, so with two
+  // windows open each one overwrote the other's work: whichever autosaved
+  // last won, and the other window's edits were gone at the next start. The
+  // first window owns saving; a later one runs with saves paused and the
+  // shell tells the user why. Windows announce themselves with heartbeats in
+  // localStorage (on file:// nothing else is shared between tabs). A window
+  // that stops heartbeating — closed, crashed — is forgotten after a while,
+  // and a paused window that finds itself alone takes over.
+  const PRESENCE_KEY = 'po:windows';
+  const HEARTBEAT_MS = 2000;
+  const GONE_MS = 120000;   // Chrome wakes timers in a hidden tab only once a minute
+  let role = null, myId = null, heartbeat = null, aloneAnnounced = false;
+  function liveWindows() {
+    const now = Date.now(), out = {};
+    try {
+      const all = JSON.parse(localStorage.getItem(PRESENCE_KEY) || '{}');
+      for (const id of Object.keys(all)) {
+        const w = all[id];
+        if (w && now - w.t < GONE_MS) out[id] = w;
+      }
+    } catch (e) { /* ignore */ }
+    return out;
+  }
+  function startHeartbeat() {
+    myId = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    clearInterval(heartbeat);
+    const beat = () => { const live = liveWindows(); live[myId] = { t: Date.now() }; writePresence(live); };
+    beat();
+    heartbeat = setInterval(beat, HEARTBEAT_MS);
+  }
+  // 'primary' (this window saves) or 'secondary' (saves are paused).
+  function claimWindow() {
+    if (!role) {
+      role = Object.keys(liveWindows()).length ? 'secondary' : 'primary';
+      if (role === 'primary') startHeartbeat();
+      else heartbeat = setInterval(watchForAlone, HEARTBEAT_MS);
+    }
+    return role;
+  }
+  // A paused window keeps looking for the window it deferred to. By the time
+  // that one is gone the two may hold different documents, so the shell asks
+  // which to keep; saving stays paused until the user answers.
+  function watchForAlone() {
+    if (role !== 'secondary') return false;
+    if (Object.keys(liveWindows()).length) {
+      // Another window opened in the meantime: back to waiting for that one.
+      if (aloneAnnounced) {
+        aloneAnnounced = false;
+        try { window.dispatchEvent(new CustomEvent('po:not-alone')); } catch (err) { /* ignore */ }
+      }
+      return false;
+    }
+    if (aloneAnnounced) return false;
+    aloneAnnounced = true;
+    try { window.dispatchEvent(new CustomEvent('po:alone')); } catch (err) { /* ignore */ }
+    return true;
+  }
+  // The user says the other window is closed. A window that was killed cannot
+  // say so itself, and its last heartbeat counts as alive for a while.
+  function otherClosed() {
+    if (role !== 'secondary') return false;
+    writePresence({});
+    return watchForAlone();
+  }
+  // The user chose this window's documents: it is the one that saves now.
+  function startSaving() {
+    if (role === 'primary') return;
+    role = 'primary';
+    startHeartbeat();
+  }
+  function releaseWindow() {
+    clearInterval(heartbeat);
+    heartbeat = null;
+    if (role === 'primary') { const live = liveWindows(); delete live[myId]; writePresence(live); }
+    role = null;
+    myId = null;
+    aloneAnnounced = false;
+  }
+
   function put(db, records, clearFirst) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
@@ -47,9 +194,12 @@ const Storage = (() => {
     });
   }
 
-  // Save a document object under a key like "writer:Untitled" or "text:notes.md"
+  // Save a document object under a key like "writer:Untitled" or "text:notes.md".
+  // Returns false, writing nothing, while this window's saves are paused.
   async function save(key, value) {
     if (frozen) return true;
+    if (role === 'secondary') return false;
+    if (flushing) journalPut(key, value);
     try {
       const db = await open();
       return await put(db, [{ key, value, updatedAt: Date.now() }], false);
@@ -63,10 +213,14 @@ const Storage = (() => {
   // saves are ignored: the page is about to reload, and a late autosave of
   // the old in-memory documents must not overwrite what was just restored.
   async function replaceAll(records) {
+    // A restore would replace what the other window is still working on.
+    if (role === 'secondary') throw new Error('PocketOffice is open in another window. Close it first, then restore the backup here.');
     const db = await open();
     frozen = true;
     try {
-      return await put(db, records.map(r => ({ key: r.key, value: r.value, updatedAt: r.updatedAt || Date.now() })), true);
+      const ok = await put(db, records.map(r => ({ key: r.key, value: r.value, updatedAt: r.updatedAt || Date.now() })), true);
+      clearJournal();   // anything left there is from before the restore
+      return ok;
     } catch (e) {
       frozen = false;
       throw e;
@@ -93,14 +247,30 @@ const Storage = (() => {
     } catch (e) { return null; }
   }
 
+  // Load a document object. A value journaled on the way out (see the journal
+  // above) is newer than what is stored, or is all there is: replay it.
   async function load(key) {
     const db = await open();
-    return new Promise((resolve, reject) => {
+    const stored = await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readonly');
       const req = tx.objectStore(STORE).get(key);
-      req.onsuccess = () => resolve(req.result ? req.result.value : null);
+      req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
+    const entry = journalPeek(key);
+    if (!entry) return stored ? stored.value : null;
+    // A page that was frozen instead of closed (back/forward cache) can save
+    // again after journaling: an entry older than what is stored is spent.
+    if (stored && entry.t < stored.updatedAt) { journalDrop(key); return stored.value; }
+    const value = stored ? withHandles(entry.value, stored.value) : entry.value;
+    // In a window whose saves are paused the record is not this one's to
+    // write; the window that saves replays it.
+    if (role === 'secondary') return value;
+    try {
+      await put(db, [{ key, value, updatedAt: entry.t }], false);
+      journalDrop(key);
+    } catch (e) { report(e); }   // stays in the journal: the next start tries again
+    return value;
   }
 
   async function remove(key) {
@@ -128,7 +298,12 @@ const Storage = (() => {
     });
   }
 
-  return { open, save, load, remove, list, replaceAll, health, requestPersist };
+  // role is 'primary' (this window saves), 'secondary' (saves are paused,
+  // because another window is or was open) or null before claimWindow().
+  return { open, save, load, remove, list, replaceAll, health, requestPersist,
+    claimWindow, otherClosed, startSaving, releaseWindow, beginFlush,
+    othersAlive: () => Object.keys(liveWindows()).length > 0,
+    get role() { return role; } };
 })();
 
 /* --------------------------------------------------------------------------
@@ -168,7 +343,17 @@ const FS = (() => {
     } catch (e) { return null; }
   }
 
-  // Open: returns { name, text, bytes, handle? }
+  // What a picked file looks like to the tools. `text` decodes with the file's
+  // own encoding (File.text() always assumes UTF-8) and `encoding` names it,
+  // so a file that was not UTF-8 can be saved back the way it was.
+  async function describe(f, handle) {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const encoding = Util.sniffEncoding(bytes);
+    return { name: f.name, bytes, encoding, handle: handle || null,
+      text: () => Promise.resolve(Util.decodeText(bytes, encoding).text) };
+  }
+
+  // Open: returns { name, text, bytes, encoding, handle }
   async function open({ accept = [{ description: 'All files', accept: { '*/*': [] } }], multiple = false } = {}) {
     if (supported()) {
       const opts = { multiple, types: accept, excludeAcceptAllOption: false };
@@ -184,11 +369,7 @@ const FS = (() => {
       }
       if (handles && handles[0]) rememberHandle(handles[0]);
       const results = [];
-      for (const h of handles) {
-        const f = await h.getFile();
-        const buf = new Uint8Array(await f.arrayBuffer());
-        results.push({ name: f.name, text: () => f.text(), bytes: buf, handle: h });
-      }
+      for (const h of handles) results.push(await describe(await h.getFile(), h));
       return multiple ? results : results[0];
     }
     // Fallback: hidden file input
@@ -199,10 +380,7 @@ const FS = (() => {
       inp.onchange = async () => {
         if (!inp.files.length) return reject(new Error('cancelled'));
         const results = [];
-        for (const f of inp.files) {
-          const buf = new Uint8Array(await f.arrayBuffer());
-          results.push({ name: f.name, text: () => f.text(), bytes: buf });
-        }
+        for (const f of inp.files) results.push(await describe(f));
         resolve(multiple ? results : results[0]);
       };
       inp.click();
@@ -462,16 +640,20 @@ const History = (() => {
   const stacks = {};
 
   function ensure(key) {
-    if (!stacks[key]) stacks[key] = { undo: [], redo: [] };
-    return stacks[key];
+    if (!stacks[key]) stacks[key] = { undo: [], redo: [], bytes: 0 };
+    const st = stacks[key];
+    if (typeof st.bytes !== 'number') {
+      st.bytes = 0;
+      for (const e of st.undo) st.bytes += e.size || 0;
+      for (const e of st.redo) st.bytes += e.size || 0;
+    }
+    return st;
   }
   const sizeOf = (state) => typeof state === 'string' ? state.length : 0;
   function trim(s) {
-    let total = 0;
-    for (const e of s.undo) total += e.size;
-    for (const e of s.redo) total += e.size;
-    while (s.undo.length > 1 && (s.undo.length > MAX || total > MAX_CHARS)) {
-      total -= s.undo.shift().size;
+    while (s.undo.length > 1 && (s.undo.length > MAX || s.bytes > MAX_CHARS)) {
+      const removed = s.undo.shift();
+      s.bytes -= removed.size || 0;
     }
   }
 
@@ -479,9 +661,12 @@ const History = (() => {
   // already made; restoreFn(stateClone) applies it back. Returns nothing.
   function snapshot(key, stateClone, restoreFn) {
     const s = ensure(key);
-    s.undo.push({ state: stateClone, restore: restoreFn, size: sizeOf(stateClone) });
     // A new action invalidates the redo branch.
+    for (const e of s.redo) s.bytes -= e.size || 0;
     s.redo.length = 0;
+    const entry = { state: stateClone, restore: restoreFn, size: sizeOf(stateClone) };
+    s.undo.push(entry);
+    s.bytes += entry.size;
     trim(s);
   }
 
@@ -495,8 +680,11 @@ const History = (() => {
     // To keep the API simple, we ask the tool for a "current snapshot" callback
     // stored on ensure(). See registerCurrentSnapshot().
     const curSnapshot = s.capture ? s.capture() : null;
+    s.bytes -= entry.size || 0;
     if (curSnapshot != null && s.captureRestore) {
-      s.redo.push({ state: curSnapshot, restore: s.captureRestore, size: sizeOf(curSnapshot) });
+      const redoEntry = { state: curSnapshot, restore: s.captureRestore, size: sizeOf(curSnapshot) };
+      s.redo.push(redoEntry);
+      s.bytes += redoEntry.size;
     }
     entry.restore(entry.state);
     return true;
@@ -507,8 +695,11 @@ const History = (() => {
     if (!s.redo.length) return false;
     const entry = s.redo.pop();
     const curSnapshot = s.capture ? s.capture() : null;
+    s.bytes -= entry.size || 0;
     if (curSnapshot != null && s.captureRestore) {
-      s.undo.push({ state: curSnapshot, restore: s.captureRestore, size: sizeOf(curSnapshot) });
+      const undoEntry = { state: curSnapshot, restore: s.captureRestore, size: sizeOf(curSnapshot) };
+      s.undo.push(undoEntry);
+      s.bytes += undoEntry.size;
       trim(s);
     }
     entry.restore(entry.state);
@@ -530,7 +721,7 @@ const History = (() => {
   }
 
   function reset(key) {
-    if (stacks[key]) { stacks[key].undo.length = 0; stacks[key].redo.length = 0; }
+    if (stacks[key]) { stacks[key].undo.length = 0; stacks[key].redo.length = 0; stacks[key].bytes = 0; }
     else ensure(key);
   }
 
@@ -549,6 +740,7 @@ const Util = (() => {
     const mime = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg'
                : ext === 'gif' ? 'image/gif'
                : ext === 'webp' ? 'image/webp'
+               : ext === 'bmp' ? 'image/bmp'
                : 'image/png';
     return 'data:' + mime + ';base64,' + btoa(bin);
   }
@@ -579,13 +771,85 @@ const Util = (() => {
   // can't store handles in IndexedDB throw DataCloneError — retry without.
   async function saveWithHandles(key, value, stripHandles) {
     try {
-      await Storage.save(key, value);
+      return await Storage.save(key, value);
     } catch (e) {
-      if (e && e.name === 'DataCloneError') await Storage.save(key, stripHandles(value));
+      if (e && e.name === 'DataCloneError') return Storage.save(key, stripHandles(value));
       else throw e;
     }
   }
-  return { bytesToBase64, deepClone, nextSeq, safeColor, safeNum, saveWithHandles };
+
+  // ---- Text file encodings ----
+  // File.text() always decodes as UTF-8, which turns any other encoding into
+  // replacement characters: a Windows-1252 or UTF-16 file opened in the Text
+  // Editor showed those, and saving wrote the damage back. sniffEncoding()
+  // looks at the start of a file, so it stays cheap for a 50 MB PDF that is
+  // never read as text; decodeText() reads the whole file and reports the
+  // encoding it used, and encodeText() writes text back in the same one.
+  function sniffEncoding(bytes) {
+    const b = bytes;
+    const at = (...sig) => sig.every((v, i) => b[i] === v);
+    if (at(0xEF, 0xBB, 0xBF)) return 'utf-8-bom';
+    if (at(0xFF, 0xFE)) return 'utf-16le';
+    if (at(0xFE, 0xFF)) return 'utf-16be';
+    // UTF-16 written without a byte-order mark: every other byte is a NUL.
+    const n = Math.min(b.length, 4096), zeros = [0, 0];
+    for (let i = 0; i < n; i++) if (b[i] === 0) zeros[i % 2]++;
+    if (n >= 4 && (zeros[0] + zeros[1]) * 5 > n * 2) return zeros[0] >= zeros[1] ? 'utf-16le' : 'utf-16be';
+    return 'utf-8';   // or Windows-1252: telling them apart takes the whole file, see decodeText()
+  }
+  // Returns { text, encoding }; the encoding is the one to save the file back with.
+  function decodeText(bytes, encoding) {
+    if (!encoding) encoding = sniffEncoding(bytes);
+    let text;
+    const body = encoding === 'utf-8-bom' ? bytes.subarray(3) : bytes;
+    const utf8 = encoding === 'utf-8' || encoding === 'utf-8-bom';
+    try {
+      // Strict: a file that is not valid UTF-8 is read as Windows-1252, the
+      // default for older Windows text files.
+      text = new TextDecoder(utf8 ? 'utf-8' : encoding, { fatal: utf8 }).decode(body);
+    } catch (e) {
+      encoding = 'windows-1252';
+      text = new TextDecoder(encoding).decode(body);
+    }
+    return { text, encoding };
+  }
+  // Inverse of decodeText. A character the encoding has no byte for becomes
+  // '?', as a Windows program would show it, rather than an error.
+  let cp1252 = null;
+  function encodeText(text, encoding = 'utf-8') {
+    if (encoding === 'windows-1252') {
+      // Ask the browser's own decoder which character each byte means, so the
+      // two can never disagree.
+      if (!cp1252) {
+        cp1252 = new Map();
+        const dec = new TextDecoder('windows-1252');
+        for (let i = 0x80; i <= 0xFF; i++) { const ch = dec.decode(Uint8Array.of(i)); if (ch.length === 1) cp1252.set(ch, i); }
+      }
+      const out = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        out[i] = c < 0x80 ? c : (cp1252.get(text[i]) ?? 0x3F);
+      }
+      return out;
+    }
+    if (encoding === 'utf-16le' || encoding === 'utf-16be') {
+      const le = encoding === 'utf-16le', out = new Uint8Array(2 + text.length * 2);
+      out.set(le ? [0xFF, 0xFE] : [0xFE, 0xFF]);   // byte-order mark, as Word and Notepad write it
+      for (let i = 0; i < text.length; i++) {
+        const u = text.charCodeAt(i);
+        out[2 + i * 2] = le ? u & 0xFF : u >> 8;
+        out[3 + i * 2] = le ? u >> 8 : u & 0xFF;
+      }
+      return out;
+    }
+    const utf8 = new TextEncoder().encode(text);
+    if (encoding !== 'utf-8-bom') return utf8;
+    const out = new Uint8Array(3 + utf8.length);
+    out.set([0xEF, 0xBB, 0xBF]);
+    out.set(utf8, 3);
+    return out;
+  }
+  return { bytesToBase64, deepClone, nextSeq, safeColor, safeNum, saveWithHandles, sniffEncoding, decodeText, encodeText };
 })();
 
 /* --------------------------------------------------------------------------
@@ -595,9 +859,16 @@ const Util = (() => {
    -------------------------------------------------------------------------- */
 const Sanitize = (() => {
   const FORBID_TAGS = ['style', 'form', 'input', 'button', 'textarea', 'select', 'option', 'iframe', 'object', 'embed', 'link', 'meta', 'base'];
+  // `id` and `name` go as well: the shell finds its toast box and dialog root
+  // by id, so an opened file carrying <div id="dialogRoot"> decided where
+  // PocketOffice's own messages appeared.
+  const FORBID_ATTR = ['formaction', 'srcdoc', 'id', 'name'];
   let hooked = false;
 
-  function html(dirty, { newTabLinks = false } = {}) {
+  // checkboxes: keep the tick boxes of a Markdown task list. Nothing else
+  // about <input> is let through, and the boxes are disabled so they are
+  // display only (Writer, which opens files from anywhere, never asks for this).
+  function html(dirty, { newTabLinks = false, checkboxes = false } = {}) {
     const P = typeof window !== 'undefined' ? window.DOMPurify : null;
     if (P && P.sanitize) {
       if (!hooked) {
@@ -613,7 +884,15 @@ const Sanitize = (() => {
       }
       Sanitize._newTabLinks = newTabLinks;
       try {
-        return P.sanitize(dirty, { FORBID_TAGS, FORBID_ATTR: ['formaction', 'srcdoc'], ADD_ATTR: ['target'] });
+        const clean = P.sanitize(dirty, {
+          FORBID_TAGS: checkboxes ? FORBID_TAGS.filter(t => t !== 'input') : FORBID_TAGS,
+          FORBID_ATTR, ADD_ATTR: ['target'],
+        });
+        if (!checkboxes) return clean;
+        return clean.replace(/<input\b[^>]*>/gi, (tag) => {
+          if (!/\btype="checkbox"/i.test(tag)) return '';
+          return /\bdisabled=""|\bdisabled(?=[\s>])/i.test(tag) ? tag : tag.replace(/^<input/i, '<input disabled');
+        });
       } finally {
         Sanitize._newTabLinks = false;
       }
@@ -629,7 +908,7 @@ const Sanitize = (() => {
     doc.body.querySelectorAll('*').forEach(el => {
       [...el.attributes].forEach(a => {
         const v = a.value.replace(/[\s\u0000-\u001f]/g, '').toLowerCase();
-        if (/^on/i.test(a.name) || a.name === 'srcdoc' || a.name === 'formaction') el.removeAttribute(a.name);
+        if (/^on/i.test(a.name) || FORBID_ATTR.includes(a.name)) el.removeAttribute(a.name);
         else if (/^(href|src|xlink:href|action)$/i.test(a.name) &&
                  (v.startsWith('javascript:') || v.startsWith('vbscript:') ||
                   (v.startsWith('data:') && !(a.name === 'src' && v.startsWith('data:image/') && !v.startsWith('data:image/svg')))))
@@ -838,7 +1117,7 @@ const PdfFonts = (() => {
    -------------------------------------------------------------------------- */
 const Backup = (() => {
   const DATA_FILE = 'pocketoffice-backup.json';
-  const KEY_RE = /^[a-z]{2,20}:[\w.:\- ]{1,120}$/i;
+  const KEY_RE = /^(writer|texteditor|calc|impress|markdown|pdf):[\w.:\- ]{1,120}$/i;
   const MAX_BYTES = 300 * 1024 * 1024;
 
   const safeName = (s, fallback) => (String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ').trim() || fallback).slice(0, 80);
@@ -936,7 +1215,7 @@ const Backup = (() => {
     if (!entry) throw new Error('No ' + DATA_FILE + ' inside — this is not a PocketOffice backup.');
     let data;
     try { data = JSON.parse(await entry.async('string')); } catch (e) { throw new Error('The backup data is damaged.'); }
-    if (!data || data.app !== 'PocketOffice' || !Array.isArray(data.records)) throw new Error('This is not a PocketOffice backup.');
+    if (!data || data.app !== 'PocketOffice' || data.format !== 1 || !Array.isArray(data.records)) throw new Error('This is not a PocketOffice backup.');
     const records = [];
     for (const r of data.records) {
       if (!r || typeof r.key !== 'string' || !KEY_RE.test(r.key) || r.key.startsWith('fs:') || r.value == null) continue;

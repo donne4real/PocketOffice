@@ -208,11 +208,10 @@ const Writer = (() => {
 
   function exec(cmd, value) {
     editor.focus();
-    // Snapshot before formatting actions so each is one undo entry.
-    if (cmd !== 'undo' && cmd !== 'redo') {
-      History.snapshot(docKey(), editor.innerHTML, (html) => { editor.innerHTML = html; markDirty(); });
-      undoArmed = false;
-    }
+    // A toolbar command is an undo entry of its own (see armSnapshot): open
+    // one now, while the document is still unchanged, so that the command's
+    // own beforeinput event does not add a second entry for the same change.
+    if (cmd !== 'undo' && cmd !== 'redo') { undoArmed = false; armSnapshot(); startBurst(); }
     // document.execCommand is deprecated but still the only reliable way to
     // apply rich-text formatting in a contentEditable surface. Wrap it so
     // the tool degrades gracefully if the API is ever removed.
@@ -314,8 +313,7 @@ const Writer = (() => {
   const fixPageBreaks = () => editor.querySelectorAll('hr.page-break').forEach(stylePageBreak);
   function insertPageBreak() {
     editor.focus();
-    History.snapshot(docKey(), editor.innerHTML, (html) => { editor.innerHTML = html; markDirty(); });
-    undoArmed = false;
+    takeSnapshot();   // one undo entry of its own
     const hr = document.createElement('hr');
     hr.className = 'page-break';
     stylePageBreak(hr);
@@ -410,18 +408,23 @@ const Writer = (() => {
   }
 
   // ----- Find & replace -----
+  // Works on the document's own text only. It used to call window.find,
+  // which searches the whole page: looking for "New" selected the toolbar's
+  // "New document" button, and Replace renamed it. Matching ignores case,
+  // for Find and Replace alike.
   function findReplace() {
     const body = document.createElement('div');
     body.style.cssText = 'min-width:380px';
     body.innerHTML = `
-      <div class="row"><label>Find</label><input type="text" id="frFind"></div>
-      <div class="row"><label>Replace</label><input type="text" id="frRepl"></div>
+      <div class="row"><label for="frFind">Find</label><input type="text" id="frFind"></div>
+      <div class="row"><label for="frRepl">Replace</label><input type="text" id="frRepl"></div>
       <div class="actions justify-start mt-8">
         <button class="tb-btn" id="frNext">Find next</button>
         <button class="tb-btn" id="frOne">Replace</button>
         <button class="tb-btn primary" id="frAll">Replace all</button>
         <span class="tb-label" id="frInfo"></span>
-      </div>`;
+      </div>
+      <p class="muted small">Searches this document. Upper and lower case are treated the same.</p>`;
     const dlg = UI.dialog({ title: 'Find & replace', body, okText: 'Close', cancelText: null,
       onOk: () => {} });
     dlg.el.querySelector('[data-act=cancel]')?.remove();
@@ -429,49 +432,94 @@ const Writer = (() => {
     const findInp = body.querySelector('#frFind');
     const replInp = body.querySelector('#frRepl');
     const info = body.querySelector('#frInfo');
-    let selRange = null;
+    const sel = window.getSelection();
 
+    // The document's text as one string, with each text node's position in it.
+    function textIndex() {
+      const nodes = [];
+      let text = '';
+      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) { nodes.push({ node: n, start: text.length }); text += n.data; }
+      return { text, nodes };
+    }
+    // Character offset of a point in the document (-1: the point is outside it).
+    function offsetOf(node, offset) {
+      if (!editor.contains(node)) return -1;
+      const { text, nodes } = textIndex();
+      if (node.nodeType === 3) {
+        const at = nodes.find(x => x.node === node);
+        return at ? at.start + offset : text.length;
+      }
+      const child = node.childNodes[offset];
+      const next = child ? nodes.find(x => child === x.node || child.contains(x.node)) : null;
+      return next ? next.start : text.length;
+    }
+    // The first match at or after `from`; past the end it wraps around.
+    function findFrom(from) {
+      const needle = findInp.value;
+      if (!needle) return null;
+      const { text, nodes } = textIndex();
+      const hay = text.toLowerCase(), want = needle.toLowerCase();
+      let start = hay.indexOf(want, Math.max(0, Math.min(from, text.length)));
+      if (start < 0 && from > 0) start = hay.indexOf(want);
+      if (start < 0) return null;
+      return { start, end: start + needle.length, nodes };
+    }
+    function rangeOf(m, start, end) {
+      const point = (off) => {
+        for (let i = m.nodes.length - 1; i >= 0; i--) if (m.nodes[i].start <= off) return [m.nodes[i].node, Math.min(off - m.nodes[i].start, m.nodes[i].node.data.length)];
+        return [editor, 0];
+      };
+      const r = document.createRange();
+      r.setStart(...point(start));
+      r.setEnd(...point(end));
+      return r;
+    }
     function findNext() {
-      const q = findInp.value;
-      if (!q) return;
-      const found = window.find(q, false, false, true);
-      info.textContent = found ? 'Found' : 'No more matches';
+      const m = findFrom(sel.rangeCount ? offsetOf(sel.focusNode, sel.focusOffset) + (sel.isCollapsed ? 0 : 1) : 0);
+      if (!m) { info.textContent = 'No matches'; return null; }
+      const r = rangeOf(m, m.start, m.end);
+      sel.removeAllRanges(); sel.addRange(r);
+      editor.focus({ preventScroll: true });
+      const block = r.startContainer.parentElement;
+      if (block && block.scrollIntoView) block.scrollIntoView({ block: 'nearest' });
+      info.textContent = 'Found';
+      return m;
+    }
+    function replaceRange(r) {
+      takeSnapshot();
+      r.deleteContents();
+      const t = document.createTextNode(replInp.value);
+      r.insertNode(t);
+      markDirty();
+      const after = document.createRange();
+      after.setStartAfter(t); after.collapse(true);
+      sel.removeAllRanges(); sel.addRange(after);
     }
     function replaceOne() {
-      const q = findInp.value, r = replInp.value;
-      const sel = window.getSelection();
-      if (sel.rangeCount && sel.toString() === q) {
-        const range = sel.getRangeAt(0);
-        range.deleteContents();
-        range.insertNode(document.createTextNode(r));
-        markDirty();
-        findNext();
-      } else {
-        findNext();
+      if (!findInp.value) return;
+      // Replace what Find selected, if it is still selected; otherwise find first.
+      if (sel.rangeCount && editor.contains(sel.anchorNode) && sel.toString().toLowerCase() === findInp.value.toLowerCase()) {
+        replaceRange(sel.getRangeAt(0));
       }
+      findNext();
     }
     function replaceAll() {
-      const q = findInp.value, r = replInp.value;
-      if (!q) return;
-      // Operate on innerText-level replacement via innerHTML is unsafe; do a DOM walk.
-      let count = 0;
-      const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
-      const toUpdate = [];
-      let node;
-      while ((node = walker.nextNode())) {
-        if (node.nodeValue.includes(q)) toUpdate.push(node);
+      if (!findInp.value) return;
+      takeSnapshot();
+      let count = 0, from = 0, m;
+      // Stop once the search has wrapped around to where it started.
+      while ((m = findFrom(from)) && m.start >= from && count < 20000) {
+        replaceRange(rangeOf(m, m.start, m.end));
+        count++;
+        from = m.start + replInp.value.length;
       }
-      toUpdate.forEach(n => {
-        const parts = n.nodeValue.split(q);
-        n.nodeValue = parts.join(r);
-        count += parts.length - 1;
-      });
-      markDirty();
       info.textContent = `Replaced ${count} occurrence${count === 1 ? '' : 's'}`;
     }
     body.querySelector('#frNext').onclick = findNext;
     body.querySelector('#frOne').onclick = replaceOne;
     body.querySelector('#frAll').onclick = replaceAll;
+    findInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); findNext(); } });
     findInp.focus();
   }
 
@@ -482,11 +530,12 @@ const Writer = (() => {
     editor.focus();
   }
 
-  function addDoc({ name = null, html = '<p><br></p>', handle = null, header = '', footer = '' } = {}) {
+  function addDoc({ name = null, html = '<p><br></p>', handle = null, header = '', footer = '', encoding = null } = {}) {
     const n = docSeq++;
     const id = 'w' + n;
     if (!name) name = 'Untitled-' + n + '.html';
-    const doc = { id, name, handle, dirty: false, html, header, footer };
+    // rev counts the edits made to the document (see afterSave).
+    const doc = { id, name, handle, dirty: false, html, header, footer, encoding, rev: 0 };
     docs.push(doc);
     activateDoc(id);
     autosaveSoon();   // persist the new tab in the session manifest soon
@@ -506,9 +555,9 @@ const Writer = (() => {
     // doc's accumulated undo stack, so guard with a per-doc flag.
     if (!d.historyReady) {
       History.reset('writer:' + id);
-      History.registerCurrentSnapshot('writer:' + id,
-        () => editor.innerHTML,
-        (html) => { editor.innerHTML = html; markDirty(); });
+      // Undo and redo both restore through here; each entry also remembers
+      // where the caret was (see undoState).
+      History.registerCurrentSnapshot('writer:' + id, undoState, restoreState);
       d.historyReady = true;
     }
     updateName(); renderTabs(); updateStatus();
@@ -568,17 +617,19 @@ const Writer = (() => {
   }
 
   // Load opened file content into the pristine active tab, or a new tab.
-  function openIntoDoc(name, handle, html, { header = '', footer = '' } = {}) {
+  // encoding: how a plain-text file was encoded, so it is saved back that way.
+  function openIntoDoc(name, handle, html, { header = '', footer = '', encoding = null } = {}) {
     if (isPristine()) {
       const d = activeDoc();
       editor.innerHTML = html;
       fixPageBreaks();
       d.name = name; d.handle = handle; d.dirty = false;
-      d.header = header; d.footer = footer;
+      d.header = header; d.footer = footer; d.encoding = encoding;
       History.reset(docKey());
+      undoArmed = false;   // typing into the opened file starts a fresh undo entry
       updateName(); renderTabs(); autosaveSoon(); updateStatus();
     } else {
-      addDoc({ name, handle, html, header, footer });
+      addDoc({ name, handle, html, header, footer, encoding });
     }
   }
   // Header/footer travel in a saved .html as <meta name="po:header|po:footer">.
@@ -600,9 +651,9 @@ const Writer = (() => {
     try {
       const f = await FS.open({
         accept: [
+          // Word's old .doc format is not listed: the converter reads .docx only.
           { description: 'Documents', accept: {
             'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
-            'application/msword': ['.doc'],
             'text/html': ['.html', '.htm'],
             'text/plain': ['.txt'],
             'application/pdf': ['.pdf'],
@@ -628,7 +679,7 @@ const Writer = (() => {
       } else {
         // Plain text: convert to paragraphs
         const html = text.split(/\r?\n/).map(l => `<p>${escapeHtml(l) || '<br>'}</p>`).join('');
-        openIntoDoc(f.name, f.handle || null, html);
+        openIntoDoc(f.name, f.handle || null, html, { encoding: f.encoding });
       }
       UI.toast(`Opened ${f.name}`, 'success');
     } catch (e) {
@@ -668,18 +719,24 @@ const Writer = (() => {
       if (ext === 'docx' || ext === 'doc') return await saveWord(d, asNew, ext);
       // Everything else defaults to .html, which round-trips losslessly.
       const outName = (ext === 'html' || ext === 'htm' || ext === 'txt') ? d.name : stripExt(d.name) + '.html';
-      let content, mime;
+      let content, mime, encoding = 'utf-8';
       if (outName.endsWith('.txt')) {
         content = editor.innerText;
         mime = 'text/plain';
+        // A file that was not UTF-8 is written back in its own encoding.
+        encoding = d.encoding || 'utf-8';
       } else {
         content = htmlFile(stripExt(d.name), d);
         mime = 'text/html';
       }
-      const bytes = new TextEncoder().encode(content);
+      // The file gets the document as it is now. Should the document change
+      // while the save is still waiting (on a permission prompt, say), it
+      // must not be shown as saved: afterSave compares the edit count.
+      const bytes = Util.encodeText(content, encoding);
+      const rev = d.rev;
       const sameFile = outName === d.name;
       const res = await FS.save({ name: outName, mime, bytes, handle: asNew || !sameFile ? null : d.handle });
-      afterSave(d, res, outName);
+      afterSave(d, res, outName, rev);
     } catch (e) {
       if (e.name !== 'AbortError') UI.toast('Save failed: ' + e.message, 'error');
     }
@@ -690,26 +747,34 @@ const Writer = (() => {
     if (canOverwrite && !d.docxOverwriteOk) {
       const ok = await UI.confirm({
         title: `Overwrite ${d.name}?`,
-        message: 'PocketOffice rewrites the Word file from what you see here. Text, headings, lists, tables, ' +
-          'images, links and character formatting are kept; page layout, headers/footers, comments and tracked ' +
-          'changes from the original are not. Use Save As… to keep the original file untouched.',
+        // Say what is really gone. "Character formatting is kept" was untrue
+        // for a file from Word: opening it drops font, size, colour,
+        // highlighting and alignment, and the rewrite made that permanent.
+        message: 'PocketOffice rewrites the Word file from what you see here. What was dropped when the file was opened ' +
+          'is lost for good: font, size, colour, highlighting and alignment, page layout, headers and footers, comments and ' +
+          'tracked changes. Kept: text, headings, lists, tables, images, links, bold, italic and underline. ' +
+          'Use Save As… to keep the original file untouched.',
         okText: 'Overwrite',
       });
       if (!ok) return;
       d.docxOverwriteOk = true;
     }
+    // Read the document before anything is awaited: a library may still have to load.
+    const rev = d.rev, data = DocExport.collect(editor), info = pageInfo();
     await Libs.need('docx');
-    const bytes = await DocExport.toDocx(editor, pageInfo());
+    const bytes = await DocExport.toDocx(editor, info, data);
     const outName = stripExt(d.name) + '.docx';
     const res = await FS.save({ name: outName, mime: DOCX_MIME, bytes, handle: canOverwrite ? d.handle : null });
-    afterSave(d, res, outName);
+    afterSave(d, res, outName, rev);
   }
 
-  function afterSave(d, res, outName) {
+  // rev: the document's edit count when its content was read for the file.
+  function afterSave(d, res, outName, rev) {
     if (res.handle) d.handle = res.handle;
     // The picker may have been given a different name; the handle knows.
     d.name = (res.handle && res.handle.name) || outName;
-    d.dirty = false;
+    // Typed in while the save was under way? Then it is not all in the file.
+    if (rev == null || d.rev === rev) d.dirty = false;
     updateName();
     renderTabs();
     autosaveSoon();
@@ -735,15 +800,22 @@ const Writer = (() => {
   async function doExport(fmt) {
     const d = activeDoc(); if (!d) return;
     const base = stripExt(d.name);
+    // Everything is read now, before a library may have to load: the user can
+    // switch tabs meanwhile, and the export would follow the new tab.
+    const info = pageInfo();
+    const data = (fmt === 'pdf' || fmt === 'docx') ? DocExport.collect(editor) : null;
+    const html = fmt === 'html' ? htmlFile(base, d) : '';
+    const text = fmt === 'txt' ? editor.innerText : '';
     try {
       if (fmt === 'html') {
-        await FS.save({ name: base + '.html', mime: 'text/html', bytes: new TextEncoder().encode(htmlFile(base, d)), handle: null });
+        await FS.save({ name: base + '.html', mime: 'text/html', bytes: new TextEncoder().encode(html), handle: null });
       } else if (fmt === 'txt') {
-        await FS.save({ name: base + '.txt', mime: 'text/plain', bytes: new TextEncoder().encode(editor.innerText), handle: null });
+        // UTF-8: this is a new file, whatever the document was opened as.
+        await FS.save({ name: base + '.txt', mime: 'text/plain', bytes: new TextEncoder().encode(text), handle: null });
       } else if (fmt === 'pdf') {
-        await exportPdf(base);
+        if (!await exportPdf(base, data, info)) return;
       } else if (fmt === 'docx') {
-        await exportDocx(base);
+        await exportDocx(base, data, info);
       }
       UI.toast(`Exported ${base}.${fmt}`, 'success');
     } catch (e) {
@@ -752,16 +824,29 @@ const Writer = (() => {
   }
 
   // Inline formatting, links, images, nested lists and tables are kept —
-  // see docexport.js.
-  async function exportPdf(base) {
+  // see docexport.js. Returns false when the user chose not to export.
+  async function exportPdf(base, data, info) {
+    // Text that the PDF fonts cannot draw would go into the file as garbage.
+    const bad = DocExport.unsupportedText(data.blocks, info);
+    if (bad.length) {
+      const ok = await UI.confirm({
+        title: 'Some characters cannot go into this PDF',
+        message: 'The document has text that PocketOffice cannot put into a PDF, because its bundled fonts cover ' +
+          'Latin scripts only — for example: ' + bad.slice(0, 6).join('  ') + (bad.length > 6 ? ' …' : '') +
+          '. It would come out as garbage. For a faithful PDF, use Print and choose "Save as PDF" there.',
+        okText: 'Export anyway', cancelText: 'Cancel',
+      });
+      if (!ok) return false;
+    }
     await Libs.need('jspdf');
-    const bytes = await DocExport.toPdf(editor, pageInfo());
+    const bytes = await DocExport.toPdf(editor, info, data);
     await FS.save({ name: base + '.pdf', mime: 'application/pdf', bytes, handle: null });
+    return true;
   }
 
-  async function exportDocx(base) {
+  async function exportDocx(base, data, info) {
     await Libs.need('docx');
-    const bytes = await DocExport.toDocx(editor, pageInfo());
+    const bytes = await DocExport.toDocx(editor, info, data);
     await FS.save({ name: base + '.docx', mime: DOCX_MIME, bytes, handle: null });
   }
 
@@ -776,20 +861,86 @@ const Writer = (() => {
   }
 
   // ----- Undo -----
-  // Debounced innerHTML snapshots: typing produces many input events, so we
-  // coalesce them into one undo entry per ~600ms pause.
+  // An undo entry is the document as it was BEFORE a change, so the snapshot
+  // is taken on `beforeinput`, which fires while the document is still as it
+  // was. (It used to be taken on `input`, after the change: typing "hello"
+  // and pressing Ctrl+Z left an "h" that could never be undone.) Typing that
+  // comes in quick succession is one entry: the first keystroke of a burst
+  // takes the snapshot, and the entry is closed after a pause of 600 ms.
   let undoTimer = null;
   let undoArmed = false;
-  function armSnapshot() {
-    if (undoArmed) return;
-    undoArmed = true;
-    const snap = editor.innerHTML;
-    History.snapshot(docKey(), snap, (html) => { editor.innerHTML = html; markDirty(); });
+  // An entry also remembers where the caret was: replacing the editor's
+  // content drops the selection, and the next letter would go in at the start.
+  const undoState = () => ({ html: editor.innerHTML, caret: saveCaret() });
+  function restoreState(s) {
+    if (typeof s === 'string') s = { html: s };   // an entry taken before the caret was recorded
+    editor.innerHTML = s.html;
+    fixPageBreaks();
+    markDirty();
+    restoreCaret(s.caret);
   }
+  // Where the caret is: the path of child indices from the editor down to its
+  // node and the offset in it, and, as a fallback, its character offset in
+  // the document's text.
+  function saveCaret() {
+    const sel = window.getSelection();
+    if (!sel.rangeCount) return null;
+    const r = sel.getRangeAt(0);
+    if (!editor.contains(r.startContainer)) return null;
+    const path = [];
+    for (let n = r.startContainer; n && n !== editor; n = n.parentNode) path.unshift([...n.parentNode.childNodes].indexOf(n));
+    const before = r.cloneRange();
+    before.selectNodeContents(editor);
+    before.setEnd(r.startContainer, r.startOffset);
+    return { path, offset: r.startOffset, char: before.toString().length };
+  }
+  function restoreCaret(c) {
+    const sel = window.getSelection();
+    const put = (node, offset) => {
+      try {
+        const r = document.createRange();
+        r.setStart(node, offset); r.collapse(true);
+        sel.removeAllRanges(); sel.addRange(r);
+        return true;
+      } catch (e) { return false; }
+    };
+    if (c && c.path) {
+      let node = editor, ok = true;
+      for (const i of c.path) { node = node.childNodes[i]; if (!node) { ok = false; break; } }
+      if (ok) {
+        const limit = node.nodeType === 3 ? node.data.length : node.childNodes.length;
+        if (c.offset <= limit && put(node, c.offset)) return true;
+      }
+    }
+    // The path did not fit (writing the content back can merge neighbouring
+    // text nodes): go by the caret's character offset.
+    const want = c && typeof c.char === 'number' ? c.char : 0;
+    let seen = 0;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (seen + n.data.length >= want) return put(n, Math.min(want - seen, n.data.length));
+      seen += n.data.length;
+    }
+    return put(editor, editor.childNodes.length);   // past the end of the text
+  }
+  // An edit of its own (a toolbar command, a replacement, a page break):
+  // one entry holding the document as it is now.
   function scheduleSnapshot() {
     clearTimeout(undoTimer);
     undoTimer = setTimeout(() => { undoArmed = false; }, 600);
-    armSnapshot();
+    if (undoArmed) return;
+    undoArmed = true;
+    History.snapshot(docKey(), undoState(), restoreState);
+  }
+  function takeSnapshot() { undoArmed = false; armSnapshot(); startBurst(); }
+  function armSnapshot() {
+    if (undoArmed) return;
+    undoArmed = true;
+    History.snapshot(docKey(), undoState(), restoreState);
+  }
+  function startBurst() {
+    clearTimeout(undoTimer);
+    undoTimer = setTimeout(() => { undoArmed = false; }, 600);
   }
   function doUndo() { History.undo(docKey()); }
   function doRedo() { History.redo(docKey()); }
@@ -797,6 +948,8 @@ const Writer = (() => {
   // ----- Dirty + autosave -----
   function markDirty() {
     const d = activeDoc();
+    // rev counts the edits, to tell whether a document changed during a save.
+    if (d) d.rev = (d.rev || 0) + 1;
     if (d && !d.dirty) { d.dirty = true; updateName(); renderTabs(); }
     autosaveSoon();
     updateStatus();
@@ -852,8 +1005,8 @@ const Writer = (() => {
   }
   // Called when the page is being hidden or closed: write any pending
   // autosave now rather than losing the last 800 ms of typing.
-  function flush() {
-    if (autosaveTimer) autosaveNow();
+  function flush(force) {
+    if (force || autosaveTimer) autosaveNow();
   }
 
   // ----- Toolbar state (active buttons) -----

@@ -12,12 +12,16 @@
     markdown:'Markdown',
   };
 
+  const DOCUMENT_TOOLS = [() => Writer, () => Calc, () => Impress, () => TextEditor, () => MarkdownReader];
+
   let currentApp = 'text';
   const apps = ['writer', 'calc', 'impress', 'text', 'pdf', 'markdown'];
 
   function setApp(name) {
     if (!apps.includes(name)) return;
     currentApp = name;
+    // Reopen on this tool next time.
+    try { localStorage.setItem('po:tool', name); } catch (e) { /* ignore */ }
     document.querySelectorAll('.app-tab').forEach(t => {
       const isActive = t.dataset.app === name;
       t.classList.toggle('active', isActive);
@@ -94,6 +98,12 @@
   };
 
   async function backupNow() {
+    // Nothing typed in this window has been stored (see "Autosave paused"
+    // below), so a backup made here would silently miss it.
+    if (Storage.role === 'secondary') {
+      UI.toast('Autosave is paused in this window, so a backup here would miss its latest changes. Back up from the other PocketOffice window.', 'warn', 9000);
+      return false;
+    }
     try {
       flushAll();
       await new Promise(r => setTimeout(r, 400));   // let pending autosaves land
@@ -109,6 +119,11 @@
   }
 
   async function restoreBackup() {
+    // A restore replaces everything the other window is still working on.
+    if (Storage.role === 'secondary') {
+      UI.toast('Close the other PocketOffice window first, then restore the backup here.', 'warn', 8000);
+      return;
+    }
     let f;
     try {
       f = await FS.open({ accept: [{ description: 'PocketOffice backup', accept: { 'application/zip': ['.zip'] } }] });
@@ -166,6 +181,76 @@
       : 'Not protected: the browser may clear this data if the disk runs low — keep a backup.';
   }
 
+  // ---- Autosave paused: PocketOffice is already open in another window ----
+  // Every tool saves its whole session, so two windows each holding a copy of
+  // the documents used to overwrite each other, and the edits made in one of
+  // them were gone at the next start (see Storage). The first window keeps
+  // saving; a later one does not, and says so here until the other is closed.
+  function pausedBar() {
+    let bar = document.getElementById('pausedBar');
+    if (bar) return bar;
+    bar = document.createElement('div');
+    bar.id = 'pausedBar';
+    bar.className = 'paused-bar';
+    bar.setAttribute('role', 'status');
+    document.getElementById('app').insertBefore(bar, document.querySelector('.workspace'));
+    const status = document.getElementById('statusAutosave');
+    if (status) status.textContent = 'autosave paused';
+    return bar;
+  }
+  function barText(bar, text) {
+    const msg = document.createElement('span');
+    msg.textContent = text;
+    return bar.appendChild(msg);
+  }
+  function showPaused() {
+    const bar = pausedBar();
+    bar.innerHTML = '';
+    barText(bar, 'PocketOffice is already open in another window, so autosave is paused here — the two would otherwise overwrite ' +
+      'each other\'s work. Save your files to disk from this window, or close the other one.');
+    bar.appendChild(UI.button('The other window is closed', {
+      title: 'Tell PocketOffice that the other window is gone (a window that crashed cannot)',
+      onClick: () => Storage.otherClosed(),
+    }));
+  }
+  // The window that was saving is gone. By now the two windows can hold
+  // different documents, so nothing is saved until the user says which to keep.
+  function showChoice() {
+    const bar = pausedBar();
+    bar.innerHTML = '';
+    barText(bar, 'The other PocketOffice window is closed. Autosave stays paused until you choose which documents to keep.');
+    bar.appendChild(UI.button('Keep this window\'s documents', {
+      title: 'Save everything open here. Changes made in the other window after this one was opened are replaced.',
+      primary: true,
+      onClick: () => {
+        // Another window may have been opened in the meantime.
+        if (Storage.othersAlive()) { UI.toast('Another PocketOffice window is open, so autosave stays paused.', 'warn', 6000); showPaused(); return; }
+        Storage.startSaving();
+        bar.remove();
+        // Nothing typed here has been stored: save all of it now.
+        saveAllNow();
+        UI.toast('Autosave is back on in this window.', 'success', 4000);
+      },
+    }));
+    bar.appendChild(UI.button('Use the other window\'s documents', {
+      title: 'Reload what the other window saved. Anything typed in this window that is not saved to disk is discarded.',
+      onClick: () => {
+        // Nothing from this window is to be journaled on the way out.
+        window.PO_RESTORING = true;
+        location.reload();
+      },
+    }));
+  }
+  window.addEventListener('po:alone', showChoice);
+  window.addEventListener('po:not-alone', showPaused);
+  function saveAllNow() {
+    const status = document.getElementById('statusAutosave');
+    if (status && status.textContent === 'autosave paused') status.textContent = '';
+    for (const tool of DOCUMENT_TOOLS) {
+      try { const t = tool(); if (t && typeof t.flush === 'function') t.flush(true); } catch (e) { /* keep going */ }
+    }
+  }
+
   // Storage problems must be visible: a silent autosave failure looks
   // exactly like everything being fine.
   let lastStorageWarn = 0;
@@ -187,6 +272,14 @@
     });
   }
 
+  // A save or export that fails deep inside a click handler used to end in
+  // the console only: the button seemed to do nothing.
+  function wireErrors() {
+    const show = (err) => UI.toast('Something went wrong: ' + ((err && err.message) || err), 'error', 7000);
+    window.addEventListener('unhandledrejection', (e) => show(e.reason));
+    window.addEventListener('error', (e) => { if (e.error) show(e.error); });
+  }
+
   // ---- Offline use of the hosted copy (service worker) ----
   // Only over http(s): opened from a folder (file://) the app is already
   // fully offline and service workers are not available there.
@@ -194,6 +287,15 @@
   function wireOffline() {
     window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; });
     window.addEventListener('appinstalled', () => { installPrompt = null; });
+    // The web-app manifest matters over http(s) only (installing the hosted
+    // copy as an app). Linked from index.html, fetching it from file:// was
+    // the one console error the app made when opened from a folder.
+    if (/^https?:$/.test(location.protocol)) {
+      const link = document.createElement('link');
+      link.rel = 'manifest';
+      link.href = 'manifest.webmanifest';
+      document.head.appendChild(link);
+    }
     if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
     // The single-file build carries everything inside itself and has no
     // sw.js beside it (PO_PDF_WORKER_SRC is set only by that build).
@@ -221,8 +323,8 @@
   // closed, write whatever is pending straight away so nothing is lost.
   function flushAll() {
     if (window.PO_RESTORING) return;
-    for (const tool of [Writer, Calc, Impress, TextEditor, MarkdownReader]) {
-      try { if (tool && typeof tool.flush === 'function') tool.flush(); } catch (e) { /* keep going */ }
+    for (const tool of DOCUMENT_TOOLS) {
+      try { const t = tool(); if (t && typeof t.flush === 'function') t.flush(); } catch (e) { /* keep going */ }
     }
   }
   function doUndoRedo(which) {
@@ -238,9 +340,12 @@
 
   function wireShortcuts() {
     document.addEventListener('keydown', (e) => {
-      // Ignore when typing in an input/textarea (except for tool-specific ones handled there)
       const tag = (e.target.tagName || '').toLowerCase();
-      const typing = tag === 'input' || tag === 'textarea';
+      // Form fields keep the browser's own undo — except the textareas that
+      // are the document in the Text Editor and Markdown and have their own
+      // history. (Impress's speaker-notes box used to lose the whole note.)
+      const nativeUndo = tag === 'input' || tag === 'select' ||
+        (tag === 'textarea' && currentApp !== 'text' && currentApp !== 'markdown');
 
       // Alt+1..6 switches apps
       if (e.altKey && /^[1-6]$/.test(e.key)) {
@@ -259,13 +364,12 @@
       // and only when the focus is in the document area (not a toolbar input).
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const k = e.key.toLowerCase();
+        // Leave toolbar inputs the tool manages internally (formula bar, find
+        // bar, …) to the browser.
+        if (nativeUndo) return;
         if (k === 'z' && !e.shiftKey) {
-          // Avoid stealing native undo from toolbar inputs the tools manage
-          // internally (formula bar, find bar, …).
-          if (tag === 'input' || tag === 'select') return;
           e.preventDefault(); doUndoRedo('undo');
         } else if (k === 'y' || (k === 'z' && e.shiftKey)) {
-          if (tag === 'input' || tag === 'select') return;
           e.preventDefault(); doUndoRedo('redo');
         }
       }
@@ -274,9 +378,19 @@
 
   // ---- Boot ----
   window.addEventListener('DOMContentLoaded', async () => {
-    // theme
+    // Before anything is restored: the first window opened owns saving, a
+    // later one pauses it (see "Autosave paused" above).
+    Storage.claimWindow();
+    // Show the paused state right away, so a second window never looks like
+    // it is saving normally while its tools are still booting.
+    if (Storage.role === 'secondary') showPaused();
+
+    // theme: the one chosen before, else the system's
     let theme = 'light';
-    try { theme = localStorage.getItem('po:theme') || 'light'; } catch (e) { /* ignore */ }
+    try {
+      theme = localStorage.getItem('po:theme')
+        || (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    } catch (e) { /* ignore */ }
     setTheme(theme);
 
     // tab strip
@@ -299,9 +413,23 @@
     document.getElementById('backupBtn').addEventListener('click', showBackup);
     wireStorageHealth();
     wireOffline();
+    wireErrors();
 
     wireShortcuts();
-    window.addEventListener('pagehide', flushAll);
+    // On the way out, save what is pending. Storage journals that write at
+    // once: the IndexedDB write itself may not finish before the page is gone.
+    window.addEventListener('pagehide', () => {
+      Storage.beginFlush();
+      flushAll();
+      Storage.releaseWindow();
+    });
+    // A page kept in the back/forward cache comes back as it was, but it gave
+    // up its turn to save on the way out.
+    window.addEventListener('pageshow', (e) => {
+      if (!e.persisted) return;
+      Storage.claimWindow();
+      if (Storage.role === 'secondary') showPaused();
+    });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushAll();
     });
@@ -309,13 +437,21 @@
     const ver = document.getElementById('statusVersion');
     if (ver) ver.textContent = `v${PO_VERSION.version} · ${PO_VERSION.date}`;
 
-    // boot tools (each is independent)
-    try { await TextEditor.boot(); } catch (e) { console.error('TextEditor boot:', e); }
-    try { await Writer.boot(); } catch (e) { console.error('Writer boot:', e); }
-    try { await Calc.boot(); } catch (e) { console.error('Calc boot:', e); }
-    try { await Impress.boot(); } catch (e) { console.error('Impress boot:', e); }
-    try { await PdfTools.boot(); } catch (e) { console.error('PdfTools boot:', e); }
-    try { await MarkdownReader.boot(); } catch (e) { console.error('MarkdownReader boot:', e); }
+    // boot tools (each is independent). A tool that cannot restore its
+    // documents must say so: an empty panel looks like an empty document.
+    const bootTool = (name, tool) => tool.boot().catch(e => {
+      console.error(name + ' boot:', e);
+      UI.toast(name + ' could not restore its documents (' + (e.message || e) + '). '
+        + 'Do not type into it; use Backup (🛟) first.', 'error', 12000);
+    });
+    try { await bootTool('Text Editor', TextEditor); } catch (e) { /* reported above */ }
+    try { await bootTool('Writer', Writer); } catch (e) { /* reported above */ }
+    try { await bootTool('Calc', Calc); } catch (e) { /* reported above */ }
+    try { await bootTool('Impress', Impress); } catch (e) { /* reported above */ }
+    try { await bootTool('PDF Tools', PdfTools); } catch (e) { /* reported above */ }
+    try { await bootTool('Markdown', MarkdownReader); } catch (e) { /* reported above */ }
+
+    if (Storage.role === 'secondary') showPaused();
 
     // Name each toolbar for assistive technology (the tools build theirs at boot).
     document.querySelectorAll('.tool-panel').forEach(panel => {
@@ -325,7 +461,10 @@
       });
     });
 
-    setApp('text');
+    // Reopen on the tool that was in use last time.
+    let last = 'text';
+    try { last = localStorage.getItem('po:tool') || 'text'; } catch (e) { /* ignore */ }
+    setApp(apps.includes(last) ? last : 'text');
     UI.toast('PocketOffice ready — Alt+1..6 to switch apps', 'success', 4000);
   });
 })();

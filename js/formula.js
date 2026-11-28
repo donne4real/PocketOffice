@@ -15,6 +15,11 @@ const Formula = (() => {
   function codeOf(e) { return e && ERRORS.has(e.message) ? e.message : '#ERROR!'; }
   const isErr = (v) => typeof v === 'string' && ERRORS.has(v);
 
+  // The sheet has this many rows and columns. A range is clamped to it (see
+  // evaluate); Calc sets its real size at start-up.
+  let gridRows = 1000, gridCols = 100;
+  function setGridSize(rows, cols) { gridRows = rows; gridCols = cols; }
+
   // ---------- Address helpers ----------
   function colName(idx) {   // 0 -> A, 25 -> Z, 26 -> AA
     let s = '';
@@ -302,6 +307,51 @@ const Formula = (() => {
     if (typeof lit === 'number') return lit;
     throw error('#VALUE!');
   }
+
+  // Round to `d` decimal places the way Excel does: on the decimal number as
+  // written, taken to 15 significant digits, with ties away from zero.
+  // Shifting by a power of ten in binary gets these wrong (ROUND(-2.5) gave
+  // -2, ROUND(1.005, 2) gave 1 and ROUNDUP(1.1, 2) gave 1.11), so the work is
+  // done on the digit string. `d` may be negative (round to tens, hundreds…).
+  // mode: 'half' = nearest, ties away from zero; 'up' = away from zero; 'down' = toward zero.
+  function decimalRound(x, d, mode) {
+    x = toNum(x); d = Math.trunc(toNum(d));
+    if (!isFinite(x) || !isFinite(d)) return x;
+    const [mant, exp] = Math.abs(x).toPrecision(15).split('e');
+    const digits = mant.replace('.', '');
+    // Digits before the decimal point: "1234.5…" has four, "0.05…" has one, "1.25e+21" has 22.
+    const point = exp ? +exp + 1 : mant.includes('.') ? mant.indexOf('.') : mant.length;
+    const keep = point + d;                 // digits that survive the rounding
+    if (keep >= digits.length) return x;
+    // A position left of the first digit is covered by leading zeros, so
+    // there is always a digit to judge by.
+    const pad = Math.max(0, -keep), k = keep + pad;
+    const ds = '0'.repeat(pad) + digits;
+    const up = mode === 'down' ? false
+      : mode === 'up' ? /[1-9]/.test(ds.slice(k))
+      : ds[k] >= '5';
+    const kept = up ? incDigits(ds.slice(0, k)) : ds.slice(0, k);
+    // Build the result as text: 268 kept at two places is "2.68", not a
+    // product of floats. `tail` places lie between the last kept digit and
+    // the point; a carry may have added a digit in front (500 to -3 is 1000).
+    const tail = point + pad - k;
+    let str;
+    if (kept.replace(/^0+/, '') === '') str = '0';
+    else if (tail >= 0) str = kept + '0'.repeat(tail);
+    else {
+      const cut = kept.length + tail;          // digits left of the point
+      str = cut > 0 ? kept.slice(0, cut) + '.' + kept.slice(cut) : '0.' + '0'.repeat(-cut) + kept;
+    }
+    const r = Number(str);
+    return x < 0 && r !== 0 ? -r : r;
+  }
+  function incDigits(s) {
+    const a = s.split('');
+    let i = a.length - 1;
+    while (i >= 0 && a[i] === '9') a[i--] = '0';
+    if (i >= 0) a[i] = String(+a[i] + 1); else a.unshift('1');
+    return a.join('');
+  }
   function toText(v) {
     if (v == null) return '';
     if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
@@ -535,7 +585,9 @@ const Formula = (() => {
       const en = parseInt(e, 10);
       body = mant + 'E' + (en < 0 ? '-' : '+') + String(Math.abs(en)).padStart(exp.length - 2, '0');
     } else {
-      let [ip, dp = ''] = v.toFixed(maxDec).split('.');
+      // Round the decimal number first (see decimalRound): toFixed on the
+      // binary value turns 1.005 into "1.00".
+      let [ip, dp = ''] = decimalRound(v, maxDec, 'half').toFixed(maxDec).split('.');
       while (dp.length > minDec && dp[dp.length - 1] === '0') dp = dp.slice(0, -1);
       const minInt = (intPart.match(/0/g) || []).length;
       if (minInt === 0 && ip === '0' && dp) ip = '';
@@ -600,9 +652,9 @@ const Formula = (() => {
     },
     ABS: (x) => Math.abs(toNum(x)),
     INT: (x) => Math.floor(toNum(x)),
-    ROUND: (x, d = 0) => { const p = Math.pow(10, toNum(d)); return Math.round(toNum(x) * p) / p; },
-    ROUNDUP: (x, d = 0) => { x = toNum(x); const p = Math.pow(10, toNum(d)); return (x < 0 ? -1 : 1) * Math.ceil(Math.abs(x) * p) / p; },
-    ROUNDDOWN: (x, d = 0) => { x = toNum(x); const p = Math.pow(10, toNum(d)); return (x < 0 ? -1 : 1) * Math.floor(Math.abs(x) * p) / p; },
+    ROUND: (x, d = 0) => decimalRound(x, d, 'half'),
+    ROUNDUP: (x, d = 0) => decimalRound(x, d, 'up'),
+    ROUNDDOWN: (x, d = 0) => decimalRound(x, d, 'down'),
     SQRT: (x) => Math.sqrt(toNum(x)),
     POWER: (x, y) => Math.pow(toNum(x), toNum(y)),
     MOD: (x, y) => { x = toNum(x); y = toNum(y); if (y === 0) throw error('#DIV/0!'); return x - y * Math.floor(x / y); },
@@ -843,8 +895,11 @@ const Formula = (() => {
       }
       case 'ref': return env.read(node.sheet, keyOf(node.col, node.row));
       case 'range': {
-        const c1 = Math.min(node.a.col, node.b.col), c2 = Math.max(node.a.col, node.b.col);
-        const r1 = Math.min(node.a.row, node.b.row), r2 = Math.max(node.a.row, node.b.row);
+        // No cell beyond the sheet exists, so a reference such as A1:A3000000
+        // means the sheet and nothing more. It used to be walked in full on
+        // every recalculation, which made each edit take seconds.
+        const c1 = Math.min(node.a.col, node.b.col), c2 = Math.min(Math.max(node.a.col, node.b.col), gridCols - 1);
+        const r1 = Math.min(node.a.row, node.b.row), r2 = Math.min(Math.max(node.a.row, node.b.row), gridRows - 1);
         const out = [];
         for (let r = r1; r <= r2; r++) {
           const row = [];
@@ -967,7 +1022,9 @@ const Formula = (() => {
       const cell = data[addr];
       let v;
       if (!cell || cell.raw == null || cell.raw === '') v = '';
-      else if (String(cell.raw)[0] !== '=') v = parseLiteral(cell.raw);
+      // A cell marked as text (fmt.text) is text whatever it looks like: it
+      // came from a spreadsheet that keeps "007" or a long account number as text.
+      else if (String(cell.raw)[0] !== '=') v = cell.fmt && cell.fmt.text ? String(cell.raw) : parseLiteral(cell.raw);
       else {
         const key = idOf(data) + '!' + addr;
         if (active.has(key)) return '#CYCLE!';
@@ -1017,9 +1074,14 @@ const Formula = (() => {
   // ---------- Display ----------
   function formatNumber(n) {
     if (!isFinite(n)) return '#NUM!';
-    // Keep reasonable precision; avoid float noise like 0.30000000000000004
-    const r = Math.round(n * 1e10) / 1e10;
-    return '' + r;
+    if (Number.isSafeInteger(n)) return String(n);   // exact: 1000000001 stayed 1000000001
+    // 15 significant digits strips binary noise (0.1 + 0.2 -> 0.3) without
+    // disturbing numbers that are exact. Multiplying by 1e10 and back, the
+    // old way, loses digits above a few million: 1000000001 came back as
+    // 1000000000.9999999.
+    let r = Number(n.toPrecision(15));
+    if (!Number.isInteger(r) && Math.abs(r) < Number.MAX_SAFE_INTEGER / 1e10) r = Math.round(r * 1e10) / 1e10;
+    return String(r);
   }
 
   return {
@@ -1027,6 +1089,7 @@ const Formula = (() => {
     colName, colIndex, keyOf, parseAddr,
     parseLiteral, tokenize, parse, evaluate, shiftRefs,
     recalcSheet, evalFormula, formatNumber, formatValue, FUNCS,
+    decimalRound, setGridSize,
   };
 })();
 

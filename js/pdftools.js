@@ -27,6 +27,7 @@ const PdfTools = (() => {
   // Per-page overlays: annotations added on top. Each entry is an array
   // of { kind:'text'|'image'|'draw', ... }. We render them into the saved PDF.
   const overlays = {};          // overlays[origPageIndex] = [...]
+  const pageDims = new Map();   // origPageIndex -> { w, h } in PDF points (with rotation applied)
 
   const $ = (id) => document.getElementById(id);
 
@@ -70,6 +71,7 @@ const PdfTools = (() => {
     pdfDoc = await task.promise;
     pageOrder = pdfDoc.numPages ? Array.from({ length: pdfDoc.numPages }, (_, i) => i) : [];
     for (const k of Object.keys(overlays)) delete overlays[k];
+    pageDims.clear();
     zoom = 1.0;
     setControlsVisible(true);
     await renderAll();
@@ -80,6 +82,7 @@ const PdfTools = (() => {
   function closeDoc() {
     pdfBytes = null; pdfDoc = null; pageOrder = [];
     for (const k of Object.keys(overlays)) delete overlays[k];
+    pageDims.clear();
     setControlsVisible(false);
     $('pdfPages').innerHTML = '';
     History.reset('pdf');
@@ -119,7 +122,11 @@ const PdfTools = (() => {
 
   async function renderPage(origIdx, canvas) {
     const page = await pdfDoc.getPage(origIdx + 1);
-    const viewport = page.getViewport({ scale: 1.2 * zoom });
+    const meta = overlays['__meta_' + origIdx];
+    const rotation = ((page.rotate || 0) + (meta && meta.rotation ? meta.rotation : 0)) % 360;
+    const baseVp = page.getViewport({ scale: 1, rotation });
+    pageDims.set(origIdx, { w: baseVp.width, h: baseVp.height });
+    const viewport = page.getViewport({ scale: 1.2 * zoom, rotation });
     const ctx = canvas.getContext('2d');
     canvas.width = viewport.width;
     canvas.height = viewport.height;
@@ -135,9 +142,10 @@ const PdfTools = (() => {
     if (!list.length) return;
     const ctx = canvas.getContext('2d');
     const w = canvas.width, h = canvas.height;
-    // The canvas is rendered at 1.2*zoom scale of the PDF point size (612x792 for letter).
-    // We store overlay coords in PDF points; convert to canvas px.
-    const sx = w / pageWidthPt(), sy = h / pageHeightPt(origIdx);
+    // Per-page point dimensions (rotation-aware), so overlays land on the
+    // right spot for any page size, not just letter.
+    const dims = pageDims.get(origIdx) || { w: 612, h: 792 };
+    const sx = w / dims.w, sy = h / dims.h;
     for (const o of list) {
       if (o.kind === 'text') {
         ctx.fillStyle = o.color || '#000000';

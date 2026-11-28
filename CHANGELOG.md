@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.1.1 — 2026-11-28
+
+### Fixes
+- Writer: undo now works — `scheduleSnapshot` was missing, so every keystroke threw and nothing was autosaved.
+- Autosave: `flush(true)` now actually saves in Text Editor, Writer and Markdown (used by “Keep this window’s documents”).
+- Second window: the “autosave is paused” notice appears immediately instead of after boot.
+
+### Improvements
+- PDF Tools: overlays now use per-page dimensions (rotation-aware) instead of a hard-coded 612×792.
+- Backup: tightened key validation and added a format-version check on restore.
+- Version bumped to 2.1.1 so the service worker cache refreshes.
+
+
 ## v2.1.0 — 2026-11-11
 
 ### Calc

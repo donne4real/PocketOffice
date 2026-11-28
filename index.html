@@ -18,7 +18,8 @@
   <title>PocketOffice</title>
   <meta name="description" content="An office suite that runs in your browser: no install, no admin rights, no internet." />
   <meta name="theme-color" content="#1668e6" />
-  <link rel="manifest" href="manifest.webmanifest" />
+  <!-- The web-app manifest is linked from js/app.js over http(s) only: from a
+       folder (file://) the browser cannot fetch it and logs an error. -->
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="icons/icon-192.png" />
   <link rel="stylesheet" href="css/app.css" />
@@ -118,7 +119,7 @@
           <span class="tb-label hidden" id="pdfDocName"></span>
           <span class="tb-sep hidden" id="pdfNavSep"></span>
           <button class="tb-btn icon-only hidden" id="pdfPrev" title="First page" aria-label="First page">⏮</button>
-          <span class="tb-label hidden" id="pdfPageInfo"></span>
+          <span class="tb-label hidden" id="pdfPageInfo" aria-live="polite"></span>
           <button class="tb-btn icon-only hidden" id="pdfNext" title="Last page" aria-label="Last page">⏭</button>
           <span class="tb-sep hidden" id="pdfZoomSep"></span>
           <button class="tb-btn icon-only hidden" id="pdfZoomOut" title="Zoom out" aria-label="Zoom out">−</button>
@@ -147,7 +148,7 @@
                   <button class="tb-btn primary" id="pdfEmptyOpen">📂 Open a PDF</button>
                   <button class="tb-btn" id="pdfEmptyMerge">🔗 Merge PDFs</button>
                 </div>
-                <p class="muted small mt-14">Honest limitation: editing existing text inside a PDF (rewriting words already in the file) isn't supported — even LibreOffice struggles with that. You can add text, signatures, images, and restructure pages freely.</p>
+                <p class="muted small mt-14">Honest limitation: editing existing text inside a PDF (rewriting words already in the file) isn't supported — even LibreOffice struggles with that. You can add text and signatures, and merge, split, reorder, rotate and delete pages.</p>
               </div>
             </div>
             <div id="pdfPages" class="hidden pdf-pages-list"></div>

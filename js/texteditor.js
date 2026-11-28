@@ -350,8 +350,8 @@ const TextEditor = (() => {
   }
 
   // Page is being hidden/closed: write any pending autosave now.
-  function flush() {
-    if (autosaveTimer) autosaveNow();
+  function flush(force) {
+    if (force || autosaveTimer) autosaveNow();
   }
 
   function wireEvents() {
