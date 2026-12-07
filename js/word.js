@@ -132,6 +132,8 @@ const Writer = (() => {
       btn('―', 'insertHorizontalRule', 'Horizontal rule'),
       btn('⤓ Page break', 'pageBreak', 'Insert page break (Ctrl+Enter)'),
       btn('▤ Header/footer', 'pageSetup', 'Header and footer for printing and export'),
+      btn('Comment', 'comment', 'Add a comment to the selection'),
+      btn('Comments', 'comments', 'View comments'),
     ]);
 
     // Tools
@@ -201,6 +203,8 @@ const Writer = (() => {
       case 'insertTable': return insertTable();
       case 'pageBreak':   return insertPageBreak();
       case 'pageSetup':   return pageSetup();
+      case 'comment':   return addComment();
+      case 'comments':  return showComments();
       default:
         exec(cmd, value);
     }
@@ -332,6 +336,58 @@ const Writer = (() => {
     sel.addRange(r);
     markDirty();
     endBurst();   // typing at once afterwards is its own undo step
+  }
+
+  // ----- Comments -----
+  function addComment() {
+    const sel = window.getSelection();
+    const text = sel && sel.rangeCount && !sel.isCollapsed && editor.contains(sel.anchorNode) ? sel.toString().trim() : '';
+    if (!text) { UI.toast('Select some text first', 'warn'); return; }
+    const note = window.prompt('Comment on: "' + text.slice(0, 60) + (text.length > 60 ? '...' : '') + '"');
+    if (note === null || note.trim() === '') return;
+    const d = activeDoc();
+    if (!d.comments) d.comments = [];
+    d.comments.push({ id: 'c' + Date.now(), text, note: note.trim(), date: new Date().toISOString() });
+    d.dirty = true;
+    autosaveSoon();
+    UI.toast('Comment added', 'success', 1800);
+  }
+  function showComments() {
+    const d = activeDoc();
+    const comments = d.comments || [];
+    const body = document.createElement('div');
+    body.className = 'about-body';
+    if (!comments.length) {
+      body.innerHTML = '<p class="muted">No comments yet. Select text and click Comment.</p>';
+    } else {
+      const ul = document.createElement('ul');
+      ul.style.listStyle = 'none';
+      ul.style.padding = '0';
+      comments.forEach(c => {
+        const li = document.createElement('li');
+        li.style.margin = '8px 0';
+        li.style.borderBottom = '1px solid var(--border)';
+        li.style.paddingBottom = '8px';
+        const q = document.createElement('div');
+        q.style.fontStyle = 'italic';
+        q.textContent = '"' + c.text + '"';
+        const n = document.createElement('div');
+        n.textContent = c.note;
+        const meta = document.createElement('div');
+        meta.className = 'muted small';
+        meta.textContent = new Date(c.date).toLocaleString();
+        const del = UI.button('Delete', { onClick: () => {
+          d.comments = (d.comments || []).filter(x => x.id !== c.id);
+          d.dirty = true;
+          autosaveSoon();
+          showComments();
+        } });
+        li.append(q, n, meta, del);
+        ul.appendChild(li);
+      });
+      body.appendChild(ul);
+    }
+    UI.dialog({ title: 'Comments', body, okText: 'Close', cancelText: null });
   }
 
   // ----- Header & footer -----
@@ -540,7 +596,7 @@ const Writer = (() => {
     const id = 'w' + n;
     if (!name) name = 'Untitled-' + n + '.html';
     // rev counts the edits made to the document (see afterSave).
-    const doc = { id, name, handle, dirty: false, html, header, footer, encoding, rev: 0 };
+    const doc = { id, name, handle, dirty: false, html, header, footer, encoding, comments: [], rev: 0 };
     docs.push(doc);
     activateDoc(id);
     autosaveSoon();   // persist the new tab in the session manifest soon
@@ -574,7 +630,7 @@ const Writer = (() => {
     const doClose = () => {
       // Park the closed doc for Ctrl+Shift+T reopen (content snapshot first).
       d.html = d.id === activeId ? editor.innerHTML : d.html;
-      closedDocs.unshift({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '', encoding: d.encoding || null });
+      closedDocs.unshift({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '', encoding: d.encoding || null, comments: d.comments || [] });
       if (closedDocs.length > 10) closedDocs.length = 10;
       docs.splice(i, 1);
       if (activeId === id) {
@@ -598,7 +654,7 @@ const Writer = (() => {
   function reopenDoc() {
     if (!closedDocs.length) { UI.toast('No recently closed documents', 'info'); return; }
     const d = closedDocs.shift();
-    docs.push({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '', encoding: d.encoding || null, rev: 0 });
+    docs.push({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '', encoding: d.encoding || null, comments: d.comments || [], rev: 0 });
     activateDoc(d.id);
     autosaveSoon();
     UI.toast(`Reopened ${d.name}`, 'success');
@@ -1009,6 +1065,7 @@ const Writer = (() => {
         id: d.id, name: d.name, dirty: d.dirty, handle: d.handle || null,
         html: d.id === activeId ? editor.innerHTML : d.html,
         header: d.header || '', footer: d.footer || '',
+        comments: d.comments || [],
         // How a plain-text file was encoded: it is saved back that way.
         encoding: d.encoding || null,
       })),
@@ -1115,6 +1172,7 @@ const Writer = (() => {
             html: s.html || '<p><br></p>',
             header: typeof s.header === 'string' ? s.header.slice(0, 200) : '',
             footer: typeof s.footer === 'string' ? s.footer.slice(0, 200) : '',
+            comments: Array.isArray(s.comments) ? s.comments : [],
             encoding: typeof s.encoding === 'string' ? s.encoding.slice(0, 32) : null,
             rev: 0,
           });
