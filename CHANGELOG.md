@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.1.8 — 2026-12-07
+
+### Added
+- Command palette (Ctrl/Cmd+K) for switching tools and common actions; `?` opens a keyboard-shortcuts help overlay.
+- Calc: Find and Find & Replace; conditional formatting rules; dynamic array spill for array-valued formulas; basic pivot table generator; charts gained area/doughnut/radar types, legend, title and axis titles.
+- PDF Tools: export all text to .txt; find text (jumps to page); fill AcroForm fields.
+- Backup: in-browser snapshots (up to 10) with one-click restore; password-encrypted backups (.enc, AES-GCM).
+- Writer: comments (add / view / delete, persisted with the document).
+- Impress: theme presets applied to all slides.
+- Text Editor: Recent files reopen.
+- i18n scaffold with embedded English/Spanish locales and a language toggle.
+- CSP hardened with `frame-ancestors 'none'`.
+
+
 ## v2.1.2 — 2026-12-07
 
 ### Fixes
