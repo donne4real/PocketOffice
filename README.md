@@ -149,6 +149,8 @@ not load the file into it — use **Open…** in Writer for that.)
 
 | Shortcut | Action |
 |----------|--------|
+| `Ctrl+K` | Open the command palette |
+| `?` | Show keyboard shortcuts |
 | `Alt+1`…`Alt+6` | Switch between the six tools |
 | `Ctrl+S` | Save current document (Writer, Text Editor, Markdown) |
 | `Ctrl+Shift+T` | Reopen the last closed tab (Writer, Calc, Impress, Text Editor) |
@@ -165,6 +167,18 @@ not load the file into it — use **Open…** in Writer for that.)
 | `Arrows` / `Space` / `Esc` | Navigate / exit present mode (Impress) |
 
 Tabs in every document tool can be **dragged to reorder**.
+
+## What's new (v2.1.3–v2.1.8)
+
+- **Command palette** (`Ctrl+K`) and **shortcuts help** (`?`).
+- **Calc**: Find/Replace, conditional formatting, dynamic arrays, pivot tables, improved charts.
+- **PDF Tools**: export text, find text, fill AcroForms.
+- **Backup**: in-browser snapshots and password-encrypted backups.
+- **Writer**: comments.
+- **Impress**: theme presets.
+- **Text Editor**: recent files reopen.
+- **i18n**: English/Spanish scaffold with language toggle.
+- **CSP** hardened.
 
 ## Architecture
 
