@@ -238,6 +238,80 @@
     });
   }
 
+  async function deriveKey(password, salt) {
+    const enc = new TextEncoder();
+    const km = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' }, km,
+      { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function encryptBytes(bytes, password) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(password, salt);
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes);
+    const out = new Uint8Array(16 + 12 + ct.byteLength);
+    out.set(salt, 0); out.set(iv, 16); out.set(new Uint8Array(ct), 28);
+    return out;
+  }
+  async function decryptBytes(bytes, password) {
+    if (bytes.length < 28) throw new Error('Not an encrypted backup');
+    const salt = bytes.slice(0, 16), iv = bytes.slice(16, 28), ct = bytes.slice(28);
+    const key = await deriveKey(password, salt);
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    return new Uint8Array(pt);
+  }
+  async function backupEncrypted() {
+    if (Storage.role === 'secondary') { UI.toast('Close the other PocketOffice window first.', 'warn', 8000); return; }
+    if (!crypto || !crypto.subtle) { UI.toast('Encryption is not available in this browser/context.', 'error', 6000); return; }
+    const pw = window.prompt('Password to encrypt the backup:');
+    if (!pw) return;
+    const pw2 = window.prompt('Confirm password:');
+    if (pw2 !== pw) { UI.toast('Passwords do not match', 'error'); return; }
+    try {
+      flushAll();
+      await new Promise(r => setTimeout(r, 400));
+      const b = await Backup.create();
+      const enc = await encryptBytes(b.bytes, pw);
+      const res = await FS.save({ name: b.name.replace(/\.zip$/i, '.enc'), mime: 'application/octet-stream', bytes: enc, handle: null });
+      UI.toast((res.downloaded ? 'Downloaded ' : 'Saved ') + ((res.handle && res.handle.name) || 'encrypted backup'), 'success', 5000);
+    } catch (e) {
+      if (e.name !== 'AbortError') UI.toast('Encrypted backup failed: ' + (e.message || e), 'error', 6000);
+    }
+  }
+  async function restoreEncrypted() {
+    if (Storage.role === 'secondary') { UI.toast('Close the other PocketOffice window first.', 'warn', 8000); return; }
+    if (!crypto || !crypto.subtle) { UI.toast('Decryption is not available in this browser/context.', 'error', 6000); return; }
+    let f;
+    try {
+      f = await FS.open({ accept: [{ description: 'Encrypted backup', accept: { 'application/octet-stream': ['.enc'] } }] });
+    } catch (e) {
+      if (e.name !== 'AbortError' && e.message !== 'cancelled') UI.toast('Could not open the file: ' + (e.message || e), 'error');
+      return;
+    }
+    const pw = window.prompt('Password to decrypt:');
+    if (!pw) return;
+    let data;
+    try {
+      const bytes = await decryptBytes(f.bytes, pw);
+      data = await Backup.read(bytes);
+    } catch (e) { UI.toast(e.message || 'Decryption failed (wrong password?)', 'error', 6000); return; }
+    const when = data.created && !isNaN(new Date(data.created)) ? new Date(data.created).toLocaleString() : 'an unknown date';
+    const ok = await UI.confirm({
+      title: 'Restore this encrypted backup?',
+      message: 'Everything now open in PocketOffice will be replaced by the backup from ' + when + '. PocketOffice will reload.',
+      okText: 'Replace and reload', danger: true,
+    });
+    if (!ok) return;
+    try {
+      window.PO_RESTORING = true;
+      await Storage.replaceAll(data.records);
+      location.reload();
+    } catch (e) {
+      window.PO_RESTORING = false;
+      UI.toast('Restore failed: ' + (e.message || e), 'error', 6000);
+    }
+  }
+
   async function showBackup() {
     const body = document.createElement('div');
     body.className = 'about-body';
@@ -249,6 +323,8 @@
       <div class="menu-col">
         <button class="tb-btn primary justify-start" id="bkNow">💾 Back up all documents (.zip)</button>
         <button class="tb-btn justify-start" id="bkRestore">📂 Restore from a backup…</button>
+        <button class="tb-btn justify-start" id="bkEnc">🔐 Back up encrypted (.enc)</button>
+        <button class="tb-btn justify-start" id="bkEncRestore">🔓 Restore encrypted backup…</button>
       </div>
       <p class="muted tight" style="margin-top:10px"><b>Snapshots</b> (stored in this browser, up to 10):</p>
       <div class="menu-col">
@@ -264,6 +340,8 @@
     showLast();
     body.querySelector('#bkNow').onclick = async () => { if (await backupNow()) showLast(); };
     body.querySelector('#bkRestore').onclick = () => { d.close(); restoreBackup(); };
+    body.querySelector('#bkEnc').onclick = () => { d.close(); backupEncrypted(); };
+    body.querySelector('#bkEncRestore').onclick = () => { d.close(); restoreEncrypted(); };
     body.querySelector('#bkSnap').onclick = () => saveSnapshot();
     refreshSnapshots();
     const h = await Storage.health();
