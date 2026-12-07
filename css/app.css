@@ -970,3 +970,48 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }
+
+/* ====================== Command palette ====================== */
+.cmdk-backdrop {
+  position: fixed; inset: 0; z-index: 1000;
+  background: rgba(20,25,40,.45);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding-top: 12vh;
+}
+.cmdk {
+  width: min(560px, 92vw);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  display: flex; flex-direction: column;
+  max-height: 60vh;
+}
+.cmdk-input {
+  border: none; outline: none;
+  padding: 12px 14px;
+  font-size: 15px;
+  background: var(--surface-2);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+.cmdk-list {
+  list-style: none; margin: 0; padding: 6px;
+  overflow: auto; flex: 1 1 auto;
+}
+.cmdk-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border-radius: var(--radius-sm);
+  cursor: pointer; color: var(--text);
+}
+.cmdk-item:hover, .cmdk-item.active {
+  background: var(--accent-soft); color: var(--text);
+}
+.cmdk-item .cmdk-key {
+  margin-left: auto; font-size: 11px; color: var(--text-faint);
+  font-family: var(--font-mono);
+}
+.cmdk-empty {
+  padding: 14px; color: var(--text-dim); text-align: center;
+}

@@ -467,6 +467,86 @@
     let last = 'text';
     try { last = localStorage.getItem('po:tool') || 'text'; } catch (e) { /* ignore */ }
     setApp(apps.includes(last) ? last : 'text');
-    UI.toast('PocketOffice ready — Alt+1..6 to switch apps', 'success', 4000);
+    UI.toast('PocketOffice ready — Alt+1..6 to switch apps, Ctrl+K for commands', 'success', 4000);
+  // ---- Command palette (Ctrl/Cmd+K) ----
+  const COMMANDS = () => [
+    { id: 'app:writer',   label: 'Switch to Writer',        run: () => setApp('writer') },
+    { id: 'app:calc',     label: 'Switch to Calc',          run: () => setApp('calc') },
+    { id: 'app:impress',  label: 'Switch to Impress',       run: () => setApp('impress') },
+    { id: 'app:text',     label: 'Switch to Text Editor',   run: () => setApp('text') },
+    { id: 'app:pdf',      label: 'Switch to PDF Tools',     run: () => setApp('pdf') },
+    { id: 'app:markdown', label: 'Switch to Markdown',      run: () => setApp('markdown') },
+    { id: 'theme',        label: 'Toggle dark / light theme', run: () => toggleTheme() },
+    { id: 'backup',       label: 'Backup all documents',    run: () => backupNow() },
+    { id: 'about',        label: 'About PocketOffice',      run: () => showAbout() },
+  ];
+
+  let cmdkBackdrop = null, cmdkActive = 0, cmdkFiltered = [];
+  function closeCmdk() {
+    if (cmdkBackdrop) { cmdkBackdrop.remove(); cmdkBackdrop = null; }
+  }
+  function openCmdk() {
+    closeCmdk();
+    cmdkBackdrop = document.createElement('div');
+    cmdkBackdrop.className = 'cmdk-backdrop';
+    const box = document.createElement('div');
+    box.className = 'cmdk';
+    const input = document.createElement('input');
+    input.className = 'cmdk-input';
+    input.type = 'text';
+    input.placeholder = 'Type a command…';
+    input.setAttribute('aria-label', 'Command palette');
+    const list = document.createElement('ul');
+    list.className = 'cmdk-list';
+    box.appendChild(input);
+    box.appendChild(list);
+    cmdkBackdrop.appendChild(box);
+    document.body.appendChild(cmdkBackdrop);
+
+    const render = () => {
+      const q = input.value.trim().toLowerCase();
+      cmdkFiltered = COMMANDS().filter(c => !q || c.label.toLowerCase().includes(q));
+      if (cmdkActive >= cmdkFiltered.length) cmdkActive = Math.max(0, cmdkFiltered.length - 1);
+      list.innerHTML = '';
+      if (!cmdkFiltered.length) {
+        const li = document.createElement('li');
+        li.className = 'cmdk-empty';
+        li.textContent = 'No matching commands';
+        list.appendChild(li);
+        return;
+      }
+      cmdkFiltered.forEach((c, i) => {
+        const li = document.createElement('li');
+        li.className = 'cmdk-item' + (i === cmdkActive ? ' active' : '');
+        li.textContent = c.label;
+        li.addEventListener('click', () => runCmdk(i));
+        list.appendChild(li);
+      });
+    };
+    const runCmdk = (i) => {
+      const c = cmdkFiltered[i];
+      if (!c) return;
+      closeCmdk();
+      try { c.run(); } catch (e) { console.error(e); }
+    };
+    input.addEventListener('input', () => { cmdkActive = 0; render(); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeCmdk(); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); cmdkActive = Math.min(cmdkFiltered.length - 1, cmdkActive + 1); render(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); cmdkActive = Math.max(0, cmdkActive - 1); render(); }
+      else if (e.key === 'Enter') { e.preventDefault(); runCmdk(cmdkActive); }
+    });
+    cmdkBackdrop.addEventListener('click', (e) => { if (e.target === cmdkBackdrop) closeCmdk(); });
+    render();
+    input.focus();
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      if (cmdkBackdrop) closeCmdk(); else openCmdk();
+    }
+  });
+
   });
 })();
