@@ -3,7 +3,7 @@
    ========================================================================== */
 
 const TextEditor = (() => {
-  // Each buffer: { id, name, mode, text, dirty, handle }
+  // Each buffer: { id, name, mode, text, dirty, handle, encoding, rev }
   const buffers = [];
   let activeId = null;
   let seq = 1;
@@ -29,10 +29,12 @@ const TextEditor = (() => {
     log: 'log', ini: 'ini', cfg: 'ini', conf: 'ini', yaml: 'txt', yml: 'txt', xml: 'html',
   };
 
-  function newBuffer({ name = null, text = '', mode = 'txt', handle = null } = {}) {
+  function newBuffer({ name = null, text = '', mode = 'txt', handle = null, encoding = null } = {}) {
     const id = 'b' + (seq++);
     if (!name) name = `Untitled-${seq - 1}.${EXT_FOR_MODE[mode] || 'txt'}`;
-    buffers.push({ id, name, text, mode, dirty: false, handle });
+    // rev counts the edits, to tell whether the text changed during a save.
+    // encoding: how the file was encoded when it was opened, so it is saved back that way.
+    buffers.push({ id, name, text, mode, dirty: false, handle, encoding, rev: 0 });
     activeId = id;
     History.reset('text:' + id);
     renderTabs();
@@ -45,6 +47,7 @@ const TextEditor = (() => {
 
   function activate(id) {
     captureActive();
+    teEndBurst();   // the buffer left starts a fresh undo entry when it comes back
     activeId = id;
     renderTabs();
     loadIntoEditor();
@@ -124,33 +127,70 @@ const TextEditor = (() => {
     autosaveSoon();
   }
 
-  // ----- Undo (per-buffer, debounced on input) -----
+  // ----- Undo (per buffer) -----
+  // As in Writer: an entry is the text as it was BEFORE a change, so the
+  // snapshot is taken on `beforeinput`. (It used to be taken on `input`, after
+  // the change: typing "hello" and pressing Ctrl+Z left an "h" that could
+  // never be undone.) Typing in quick succession is one entry. An entry also
+  // remembers the caret and the scroll position, which writing the text back
+  // would drop.
   let teUndoTimer = null;
-  let teUndoArmed = {};
+  const teUndoArmed = {};
   function teSnapshotKey() { const b = active(); return b ? 'text:' + b.id : null; }
-  function teCapture() { const b = active(); return b ? b.text : null; }
-  function teRestore(text) {
+  function teState() {
+    const b = active(), ta = els.textarea();
+    return b ? { text: ta.value, caret: [ta.selectionStart, ta.selectionEnd, ta.selectionDirection || 'none', ta.scrollTop] } : null;
+  }
+  function teRestore(s) {
     const b = active(); if (!b) return;
-    b.text = text; els.textarea().value = text;
+    if (typeof s === 'string') s = { text: s, caret: null };   // an entry taken before the caret was recorded
+    const ta = els.textarea();
+    b.text = s.text; ta.value = s.text;
+    if (s.caret) {
+      try {
+        ta.setSelectionRange(Math.min(s.caret[0], s.text.length), Math.min(s.caret[1], s.text.length), s.caret[2]);
+        ta.scrollTop = s.caret[3];
+      } catch (e) { /* the caret lands at the start */ }
+    }
     updateGutter(); updateStatus(); markDirty();
   }
-  function teScheduleSnapshot() {
+  function teArmSnapshot() {
     const b = active(); if (!b) return;
     const key = 'text:' + b.id;
-    clearTimeout(teUndoTimer);
-    teUndoTimer = setTimeout(() => { teUndoArmed[key] = false; }, 600);
     if (teUndoArmed[key]) return;
     teUndoArmed[key] = true;
-    History.registerCurrentSnapshot(key, () => teCapture(), (t) => teRestore(t));
-    History.snapshot(key, b.text, (t) => teRestore(t));
+    History.registerCurrentSnapshot(key, () => teState(), teRestore);
+    History.snapshot(key, teState(), teRestore);
   }
-  function teUndo() { const k = teSnapshotKey(); if (k) History.undo(k); }
-  function teRedo() { const k = teSnapshotKey(); if (k) History.redo(k); }
+  function teStartBurst() {
+    const key = teSnapshotKey();
+    clearTimeout(teUndoTimer);
+    teUndoTimer = setTimeout(() => { if (key) teUndoArmed[key] = false; }, 600);
+  }
+  // After an undo or a redo the next change is a new entry, even when it
+  // comes at once: that entry is what clears the redo branch, so typing on
+  // must not be able to "redo" over it.
+  function teEndBurst() {
+    clearTimeout(teUndoTimer);
+    const key = teSnapshotKey();
+    if (key) teUndoArmed[key] = false;
+  }
+  // One Ctrl+Z is one visible step. The entries hold the text as it was before
+  // each change, so after "undo, change, undo" the next entry holds the text
+  // that is already showing; such an entry is stepped over.
+  function teStep(where) {
+    const key = teSnapshotKey(); if (!key) return;
+    const text = els.textarea().value;
+    do { History[where](key); } while (els.textarea().value === text && History.can(key)[where]);
+  }
+  function teUndo() { teEndBurst(); teStep('undo'); }
+  function teRedo() { teEndBurst(); teStep('redo'); }
 
   function markDirty() {
     const b = active();
     if (!b) return;
     b.text = els.textarea().value;
+    b.rev++;
     if (!b.dirty) { b.dirty = true; renderTabs(); }
     updateGutter();
     updateStatus();
@@ -165,9 +205,12 @@ const TextEditor = (() => {
     els.gutter().textContent = nums.join('\n');
   }
 
+  // The status bar belongs to the tool on screen.
   function updateStatus() {
     const b = active();
+    const panel = $('panel-text');
     if (!b) { els.status().textContent = ''; return; }
+    if (!panel || !panel.classList.contains('active')) return;
     const text = b.text;
     const lines = text.split('\n').length;
     const chars = text.length;
@@ -180,7 +223,10 @@ const TextEditor = (() => {
     try {
       const f = await FS.open({ multiple: false });
       const text = await f.text();
-      newBuffer({ name: f.name, text, mode: MODE_FOR_EXT[(f.name.split('.').pop() || 'txt').toLowerCase()] || 'txt', handle: f.handle || null });
+      newBuffer({
+        name: f.name, text, handle: f.handle || null, encoding: f.encoding,
+        mode: MODE_FOR_EXT[(f.name.split('.').pop() || 'txt').toLowerCase()] || 'txt',
+      });
       UI.toast(`Opened ${f.name}`, 'success');
     } catch (e) {
       if (e.name !== 'AbortError') UI.toast('Open failed: ' + e.message, 'error');
@@ -191,23 +237,32 @@ const TextEditor = (() => {
     const b = active();
     if (!b) return;
     b.text = els.textarea().value;
-    const ext = EXT_FOR_MODE[b.mode] || 'txt';
-    const name = b.name.endsWith('.' + ext) ? b.name : b.name.replace(/\.[^.]*$/, '') + '.' + ext;
-    const mime = b.mode === 'html' ? 'text/html'
-      : b.mode === 'json' || b.mode === 'js' || b.mode === 'csv' ? 'text/plain'
-      : 'text/plain';
-    const bytes = new TextEncoder().encode(b.text);
+    // The file keeps its name. (It used to be renamed to the mode's extension
+    // on every save: "deploy.yaml" was saved as "deploy.txt", a new file,
+    // while the original stayed as it was.)
+    const name = b.name;
+    const mime = b.mode === 'html' ? 'text/html' : 'text/plain';
+    // The file is written back in the encoding it was opened in; one saved
+    // under a new name (Save As…) is UTF-8.
+    const out = Util.encodeForSave(b.text, asNew ? 'utf-8' : (b.encoding || 'utf-8'));
+    // The file gets the text as it is now. Should the text change while the
+    // save is still waiting, it must not be shown as saved: rev is compared.
+    const revAt = b.rev;
     try {
       const res = await FS.save({
         name,
         mime,
-        bytes,
+        bytes: out.bytes,
         handle: asNew ? null : b.handle,
       });
       if (res.handle) b.handle = res.handle;
       // The picker may have been given a different name; the handle knows.
       b.name = (res.handle && res.handle.name) || name;
-      b.dirty = false;
+      if (out.changed) {
+        UI.toast(`Saved as UTF-8: the file was ${Util.encodingName(b.encoding)}, which cannot hold every character in it now.`, 'warn', 7000);
+      }
+      b.encoding = out.encoding;
+      if (b.rev === revAt) b.dirty = false;
       renderTabs();
       autosaveSoon();
       UI.toast(res.downloaded ? `Downloaded ${b.name}` : `Saved ${b.name}`, 'success');
@@ -217,47 +272,106 @@ const TextEditor = (() => {
   }
 
   // ----- Find -----
-  let findMatches = [];
+  // Which match is the current one; the matches themselves are looked up
+  // again every time (the text may have changed since the query was typed,
+  // which used to leave the positions pointing at the wrong places).
   let findIdx = -1;
 
   function toggleFind() {
     const bar = els.findBar();
     bar.classList.toggle('open');
-    if (bar.classList.contains('open')) els.findIn().focus();
+    if (bar.classList.contains('open')) { els.findIn().focus(); runFind(); }
+    else els.textarea().focus();   // back to the document, at the match
   }
 
-  function runFind() {
-    const q = els.findIn().value;
-    const ta = els.textarea();
-    if (!q) { findMatches = []; findIdx = -1; els.findCnt().textContent = ''; return; }
-    const text = ta.value;
-    findMatches = [];
+  // Where the query occurs in the editor's text, ignoring case.
+  function findMatches(q) {
+    const lower = els.textarea().value.toLowerCase(), lq = q.toLowerCase();
+    const out = [];
     let i = 0;
-    const lower = text.toLowerCase();
-    const lq = q.toLowerCase();
-    while ((i = lower.indexOf(lq, i)) !== -1) { findMatches.push(i); i += lq.length; }
-    if (!findMatches.length) {
-      els.findCnt().textContent = '0 / 0';
-      ta.setSelectionRange(0, 0);
-      return;
-    }
-    findIdx = 0;
-    jumpToMatch();
+    while (lq && (i = lower.indexOf(lq, i)) !== -1) { out.push(i); i += lq.length; }
+    return out;
   }
-
-  function jumpToMatch(dir = 1) {
-    if (!findMatches.length) return;
-    findIdx = (findIdx + dir + findMatches.length) % findMatches.length;
-    const start = findMatches[findIdx];
+  // Scroll the selection into view. A textarea does not tell where its caret
+  // is, and neither setting its selection nor focusing it from a script
+  // scrolls it, so the text up to the selection is measured in a hidden copy
+  // of the textarea with the same font, width and padding. (A line count
+  // times a fixed line height used to do this, and was wrong whenever a line
+  // wrapped.)
+  let mirror = null;
+  function revealSelection(ta) {
+    const cs = getComputedStyle(ta);
+    if (!mirror) {
+      mirror = document.createElement('div');
+      mirror.setAttribute('aria-hidden', 'true');
+      mirror.style.cssText = 'position:fixed;left:-9999px;top:0;height:auto;visibility:hidden;overflow:hidden;pointer-events:none';
+    }
+    for (const p of ['boxSizing', 'width', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+      'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+      'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontVariant', 'fontStretch', 'lineHeight',
+      'letterSpacing', 'wordSpacing', 'textTransform', 'textIndent', 'tabSize', 'wordBreak']) {
+      mirror.style[p] = cs[p];
+    }
+    // Whether a textarea's lines wrap follows its wrap attribute, not the
+    // white-space of the element itself.
+    const wraps = ta.wrap !== 'off';
+    mirror.style.whiteSpace = wraps ? 'pre-wrap' : 'pre';
+    mirror.style.overflowWrap = wraps ? 'break-word' : 'normal';
+    const start = ta.selectionStart;
+    // Without wrapping every line is one row high, so in a long file only the
+    // last hundred lines have to be measured; the rows above just get counted.
+    let from = 0, rowsBefore = 0;
+    if (!wraps && start > 20000) {
+      from = start;
+      for (let n = 0; n < 100 && from > 0; n++) from = ta.value.lastIndexOf('\n', from - 1) + 1;
+      for (let i = 0; i < from; i++) if (ta.value.charCodeAt(i) === 10) rowsBefore++;
+    }
+    mirror.textContent = ta.value.substring(from, start);
+    const span = document.createElement('span');
+    span.textContent = ta.value.substring(start, ta.selectionEnd) || '\u200b';
+    mirror.appendChild(span);
+    document.body.appendChild(mirror);
+    const lineHeight = span.offsetHeight;
+    const top = span.offsetTop + rowsBefore * lineHeight, bottom = top + lineHeight;
+    mirror.remove();
+    if (top < ta.scrollTop) ta.scrollTop = top;
+    else if (bottom > ta.scrollTop + ta.clientHeight) ta.scrollTop = bottom - ta.clientHeight;
+  }
+  // The query changed: the first match is the current one.
+  function runFind() {
+    findIdx = findMatches(els.findIn().value).length ? 0 : -1;
+    showMatch();
+  }
+  function showMatch() {
     const q = els.findIn().value;
+    const matches = findMatches(q);
     const ta = els.textarea();
-    ta.focus();
+    if (!matches.length) { els.findCnt().textContent = q ? '0 / 0' : ''; return; }
+    if (findIdx < 0 || findIdx >= matches.length) findIdx = 0;
+    const start = matches[findIdx];
+    // Typed or clicked in the search bar: the focus stays there, so a query
+    // goes on in the box and is not typed into the document.
+    const fromBar = els.findBar().contains(document.activeElement);
     ta.setSelectionRange(start, start + q.length);
-    // scroll into view
-    const lineNum = ta.value.substr(0, start).split('\n').length;
-    const lineHeight = 19.5;
-    ta.scrollTop = (lineNum - 4) * lineHeight;
-    els.findCnt().textContent = `${findIdx + 1} / ${findMatches.length}`;
+    revealSelection(ta);
+    if (fromBar) els.findIn().focus({ preventScroll: true });
+    els.findCnt().textContent = `${findIdx + 1} / ${matches.length}`;
+  }
+  function jumpToMatch(dir = 1) {
+    const matches = findMatches(els.findIn().value);
+    if (!matches.length) { els.findCnt().textContent = '0 / 0'; return; }
+    findIdx = (findIdx + dir + matches.length) % matches.length;
+    showMatch();
+  }
+  // The text changed under an open search: the current match is the first
+  // one at or after the caret. The caret stays where the user put it.
+  function resyncFind() {
+    if (!els.findBar().classList.contains('open')) return;
+    const matches = findMatches(els.findIn().value);
+    if (!matches.length) { findIdx = -1; els.findCnt().textContent = '0 / 0'; return; }
+    const caret = els.textarea().selectionStart;
+    findIdx = Math.max(0, matches.findIndex(s => s >= caret));
+    els.findCnt().textContent = `${findIdx + 1} / ${matches.length}`;
   }
 
   // ----- Autosave to IndexedDB -----
@@ -277,11 +391,13 @@ const TextEditor = (() => {
     captureActive();
     const record = {
       active: activeId,
-      buffers: buffers.map(b => ({ id: b.id, name: b.name, text: b.text, mode: b.mode, dirty: b.dirty, handle: b.handle || null })),
+      buffers: buffers.map(b => ({ id: b.id, name: b.name, text: b.text, mode: b.mode, dirty: b.dirty, handle: b.handle || null, encoding: b.encoding || null })),
     };
     try {
-      await Util.saveWithHandles(SESSION_KEY, record,
+      const saved = await Util.saveWithHandles(SESSION_KEY, record,
         (r) => Object.assign({}, r, { buffers: r.buffers.map(b => Object.assign({}, b, { handle: null })) }));
+      // false: another window of PocketOffice owns the stored tabs.
+      if (saved === false) return;
     } catch (e) { return; }
     const el = document.getElementById('statusAutosave');
     if (el) {
@@ -317,6 +433,7 @@ const TextEditor = (() => {
           buffers.push({
             id, name: v.name || 'Untitled.txt', text: v.text || '', mode: v.mode || 'txt',
             dirty: !!v.dirty, handle: (v.handle && typeof v.handle === 'object') ? v.handle : null,
+            encoding: typeof v.encoding === 'string' ? v.encoding.slice(0, 32) : null, rev: 0,
           });
         }
         seq = Util.nextSeq([...seen], 'b');
@@ -329,7 +446,7 @@ const TextEditor = (() => {
           const v = it.value || {};
           buffers.push({
             id: 'b' + (seq++), name: it.key.replace(/^text:/, ''),
-            text: v.text || '', mode: v.mode || 'txt', dirty: false, handle: null,
+            text: v.text || '', mode: v.mode || 'txt', dirty: false, handle: null, encoding: null, rev: 0,
           });
         }
         if (buffers.length) {
@@ -349,22 +466,28 @@ const TextEditor = (() => {
     if (!buffers.length) newBuffer({ name: 'Untitled-1.txt', text: '', mode: 'txt' });
   }
 
-  // Page is being hidden/closed: write any pending autosave now.
+  // Called when the page is being hidden or closed: write any pending
+  // autosave now rather than losing the last 800 ms of typing.
   function flush(force) {
-    if (force || autosaveTimer) autosaveNow();
+    if (force || autosaveTimer) return autosaveNow();
   }
 
   function wireEvents() {
     const ta = els.textarea();
-    ta.addEventListener('input', () => { teScheduleSnapshot(); markDirty(); });
+    // beforeinput: the undo entry is the text as it was BEFORE the change
+    // (see "Undo"). `input` only marks the text as changed.
+    ta.addEventListener('beforeinput', () => { teArmSnapshot(); teStartBurst(); });
+    ta.addEventListener('input', () => { markDirty(); resyncFind(); });
     ta.addEventListener('keydown', (e) => {
       // Tab inserts 4 spaces instead of moving focus
       if (e.key === 'Tab') {
         e.preventDefault();
+        teEndBurst(); teArmSnapshot();   // an edit of its own
         const s = ta.selectionStart, en = ta.selectionEnd;
         ta.value = ta.value.substring(0, s) + '    ' + ta.value.substring(en);
         ta.selectionStart = ta.selectionEnd = s + 4;
         markDirty();
+        teEndBurst();
       }
       if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
         // Ctrl+Enter = quick save
@@ -412,7 +535,7 @@ const TextEditor = (() => {
 
   function onActivate() {
     // when switching TO text editor
-    setTimeout(() => els.textarea().focus(), 0);
+    setTimeout(() => { els.textarea().focus(); updateStatus(); }, 0);
   }
 
   return { boot, newBuffer, onActivate, flush, undo: teUndo, redo: teRedo, reopen: reopenBuffer };

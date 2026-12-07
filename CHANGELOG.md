@@ -1,16 +1,113 @@
 # Changelog
 
+## v2.1.2 — 2026-12-07
+
+### Fixes
+- Undo in the Text Editor and Markdown: Ctrl+Z takes away what was typed. The
+  entry used to be taken after the first keystroke, so undoing “hello” left an
+  “h” behind that nothing could undo.
+- Undo there also remembers the caret and the scroll position, so it puts the
+  caret back where it was instead of at the start of the document.
+- Undo in Writer, the Text Editor and Markdown: typing right after an undo
+  discards what was undone, as in other editors. Ctrl+Y used to bring it back
+  over the new text.
+- One Ctrl+Z is one visible step: after “undo, type, undo” there is no press in
+  between that changes nothing.
+- Writer: Replace all is one undo step.
+- Markdown: opening a file starts a fresh history, so undo cannot bring back
+  the draft the file replaced.
+- Text files keep their encoding (Writer, Text Editor, Markdown). A
+  Windows-1252 file is saved back in Windows-1252; it used to be reported as
+  UTF-8 when opened, and so saved.
+- If a character is added that the file’s encoding has no byte for (an emoji
+  in a Windows-1252 file), the file is saved as UTF-8 instead and a notice says so.
+- Text Editor: Save keeps the file’s name. A file with an extension the Text
+  Editor did not know, such as `deploy.yaml`, was saved as `deploy.txt`: a new
+  file, with the original left as it was.
+- Text Editor: Find starts on the first match (it used to skip to the second),
+  keeps its places as the text changes, leaves the keyboard focus where it
+  was, and scrolls to the match however the text is wrapped.
+- The status bar shows the counts of the tool on screen, not of another one.
+- Text Editor and Markdown: text typed while a save is still waiting keeps the
+  document marked unsaved.
+- PDF Tools: text and a signature put on a turned page are saved where they
+  were put, turned with the page. They used to come out somewhere else on the
+  page, and the wrong way round.
+- PDF Tools: lifting the pen while signing no longer draws a line to where it
+  goes down again.
+- PDF Tools: a turn and a zoom started at once no longer list every page twice.
+- PDF Tools: title, author, subject and keywords are carried into the saved file.
+- PDF Tools: a turn stays with its page when pages are reordered.
+
+### Improvements
+- Markdown: task lists show their tick boxes in the preview, for reading.
+- Markdown: Open asks before replacing a draft that has changes in no file.
+- PDF Tools: Save shows a coloured edge while there is something to save.
+  Opening, closing or merging over unsaved changes asks first, as does
+  leaving the page with some.
+- PDF Tools: the text and signature dialogs give the size of the page as it is
+  shown, and Split writes the pages as they are shown, turns and all.
+- PDF Tools: text in a script its font cannot write is refused with a message.
+  It used to make the whole file fail to save.
+
+### Project
+- The browser suite has a regression check for every fix above
+  (`tests/browser/e2e-tools.js`), driven with real keystrokes and mouse clicks.
+- The About and Backup dialogs, the README and START-HERE say that PDF Tools
+  keeps a PDF and its changes only by saving a file. The Save button's tooltip
+  says what its coloured edge means.
+- Version bumped to 2.1.2 so the service worker cache refreshes.
+
+
 ## v2.1.1 — 2026-11-28
 
 ### Fixes
 - Writer: undo now works — `scheduleSnapshot` was missing, so every keystroke threw and nothing was autosaved.
 - Autosave: `flush(true)` now actually saves in Text Editor, Writer and Markdown (used by “Keep this window’s documents”).
 - Second window: the “autosave is paused” notice appears immediately instead of after boot.
+- Writer: an undo entry is the document as it was before the change, with the caret where it was, and a toolbar command (bold, a page break, …) is an entry of its own.
+- Writer: Find and Replace work on the document only. They used to search the whole window, so looking for “New” selected the toolbar's “New document” button, and Replace renamed it.
+- Writer: a merged cell keeps its span in `.docx` and in PDF export. It used to come out as one cell, with the rest of its row pushed aside.
+- Writer: the question before saving over an opened Word file says what is really lost for good (font, size, colour, highlighting, alignment, page layout, headers and footers, comments, tracked changes). It used to say that character formatting is kept.
+- Writer: a document changed while its save is still waiting, on a permission prompt say, is not shown as saved.
+- Writer: Export takes the document as it was at the click. It used to follow whichever tab was on top while a library was still loading.
+- Writer: Open no longer offers Word's old `.doc` files, which cannot be read.
+- Text files: a Windows-1252 or UTF-16 file opened as replacement characters, and saving wrote the damage back.
+- Calc: can be used without a mouse. Tab reaches the grid, where the arrows, typing, Enter, Delete and the clipboard work.
+- Calc: scrolling down no longer freezes the page for about half a second at a time.
+- Calc: cells a spreadsheet holds as text (“007”, a long account number) stay text.
+- Calc: formulas the file holds without a saved result are imported, with their number formats. Files from tools that do not calculate hold no other kind, so the bundled sample opened without its formulas.
+- Calc: rounding as Excel does it. `ROUND(-2.5)` gave -2, `ROUND(1.005, 2)` gave 1 and `ROUNDUP(1.1, 2)` gave 1.11.
+- Calc: results are shown in full. 1000000001 came back as 1000000000.9999999.
+- Calc: a formula over a huge range, such as `A1:A3000000`, no longer takes seconds on every edit.
+- Impress: pictures in an opened `.pptx` are no longer dropped. Every picture in every file was.
+- Impress: a filled shape that carries text is drawn, can be edited and is saved. It was imported but never drawn, so its label was invisible and lost.
+- Impress: shapes and pictures keep the order they are stacked in the file. Pictures used to come out above every shape.
+- Impress: text is drawn at the size the slide calls for, on the canvas, in Present mode and on paper. A fixed pixel size was right in only one of them.
+- Impress: Ctrl+Z in a text box other than the document, such as the speaker notes, is the browser's undo again. It used to undo a slide change and lose what was typed.
+- Writer, Calc, Impress: undo and redo are autosaved like any other change. The undone edit used to be back after a restart.
+- A save or export that fails inside a click handler is reported. It used to end in the console only, and the button seemed to do nothing.
+- A tool that cannot restore its documents says so. An empty panel looked like an empty document.
+- An opened HTML file can no longer decide where PocketOffice's own messages appear. A file carrying `<div id="dialogRoot">` could.
+- Opened from a folder (`file://`), PocketOffice no longer logs an error about the app manifest.
+- `start.bat` looks for Edge or Chrome before trying the Windows file association. `start` reports success even when the `.html` file is blocked or handed to an editor, so the rest of the script never ran.
 
 ### Improvements
 - PDF Tools: overlays now use per-page dimensions (rotation-aware) instead of a hard-coded 612×792.
 - Backup: tightened key validation and added a format-version check on restore.
+- Writer: exporting a PDF with text its fonts cannot draw (Cyrillic, Greek, Chinese…) warns first and points to Print → “Save as PDF”. It used to go into the file as garbage, unsaid.
+- PocketOffice open twice: two windows each saved their whole session over the other's, so edits made in one of them were gone at the next start. The first window keeps saving; a later one pauses autosave and says so, and when the other window is closed it asks which set of documents to keep. Backup is refused in a paused window, where it would silently miss that window's latest changes.
+- Save on close: a change made just before a reload or close is kept. A write started on the way out did not finish before the page was gone, so the last keystrokes were lost.
+- PocketOffice reopens on the tool that was in use last time.
+- Impress: Present mode follows the window size, and changing the slide background is an undo step.
+- Impress: pictures in BMP format are read; pictures the browser cannot draw (WMF, EMF, TIFF) are skipped and counted in the message after opening.
 - Version bumped to 2.1.1 so the service worker cache refreshes.
+
+### Project
+- The browser checks send real keystrokes and mouse clicks, answer “Leave site?” prompts so that a run goes on, and open a second tab to try two windows.
+- CI checks that every script parses. A single misplaced `const` once kept all of Calc from loading.
+- Undo history keeps a running total of its size instead of measuring every entry on each keystroke.
+- The PDF Tools start screen no longer offers pictures, which cannot be put on a PDF.
 
 
 ## v2.1.0 — 2026-11-11

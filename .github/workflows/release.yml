@@ -2,7 +2,7 @@ name: Release
 
 # Push a version tag to publish a release:
 #   1. set the new version in js/version.js (and package.json), commit, push
-#   2. git tag v2.1.0 && git push origin v2.1.0
+#   2. git tag v<version> && git push origin v<version>   (the version from step 1)
 # The release gets two downloads:
 #   - PocketOffice-standalone.html  (the whole app in one file)
 #   - PocketOffice-<tag>.zip        (the folder version: unzip, run start.bat)

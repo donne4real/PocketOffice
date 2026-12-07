@@ -61,6 +61,10 @@ IT clean-up can erase. Click **🛟** (top right) to save everything from every
 tool into one `.zip`, with ordinary copies of each document inside, and to
 restore from it later. PocketOffice also warns you if autosave stops working.
 
+PDF Tools is the one exception: a PDF and the changes made to it are kept
+only by saving a file. The Save button shows a coloured edge while there is
+something to save, and PocketOffice asks before it would drop unsaved changes.
+
 **PocketOffice open twice?** Each window keeps its own copy of every open
 document, so two windows saving at once would overwrite each other's work. If
 PocketOffice is already open in another window of the same browser, the
@@ -89,20 +93,32 @@ The font menus offer two groups:
 ### Honest limitations
 
 Editing *existing* text baked into a PDF (rewriting words already in the file)
-isn't supported — even LibreOffice struggles with that. You can add text,
-signatures, images, and restructure pages freely.
+isn't supported — even LibreOffice struggles with that. You can add text and
+signatures and restructure pages freely, but not put pictures on a PDF. Text
+added to a PDF is written with one of the PDF standard fonts, which cover
+Latin scripts only; other writing is refused with a message.
 
 **PDF export** embeds the three bundled font families (Inter, Lora, JetBrains
 Mono — regular/bold/italic, latin subset) into generated PDFs, so those
 documents look right on any machine. System fonts (Calibri, Cambria, …) can't
 be embedded: they export as the closest PDF standard font (Helvetica, Times or
 Courier), and in `.docx`/`.pptx` exports they depend on the recipient's PC
-having them installed.
+having them installed. The bundled fonts cover Latin scripts only, so Writer
+warns before exporting a PDF with characters they cannot draw (Cyrillic,
+Greek, Arabic, Chinese, …) and points to Print → “Save as PDF”, which uses the
+fonts installed on the PC.
 
-**Writer's `.docx` round trip** keeps text, headings, lists, tables, images,
-links and character formatting. Page layout, headers/footers, comments and
-tracked changes from an opened Word file are not kept, so Save asks before
-overwriting the original (use Save As… to keep it untouched).
+**Writer's `.docx` round trip.** Writer writes real `.docx` files; reading one
+is deliberately simple. An opened Word file keeps its text, headings, lists,
+tables, images, links, bold, italic and underline. Font, size, colour,
+highlighting, alignment, page layout, headers and footers, comments and
+tracked changes are not kept, so Save asks before overwriting the original
+(use Save As… to keep it untouched).
+
+**Text files keep their encoding.** A text file is opened as UTF-8, UTF-16 or
+Windows-1252, whichever it is, and saved back the same way (Writer, Text
+Editor, Markdown). If a character you added doesn't fit that encoding — an
+emoji in a Windows-1252 file — the file is saved as UTF-8 and a notice says so.
 
 ## Quick start
 

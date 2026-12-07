@@ -892,6 +892,8 @@ body.theme-dark .calc-cell.calc-num { color: var(--text); }
 .md-preview img { max-width: 100%; }
 .md-preview hr { border: 0; border-top: 2px solid var(--border-soft); margin: 20px 0; }
 .md-preview input[type=checkbox] { margin-right: 6px; }
+/* A task-list item has its tick box where the bullet would be. */
+.md-preview li:has(> input[type=checkbox]) { list-style: none; margin-left: -20px; }
 
 /* ==========================================================================
    Print — hide the app chrome, show only the active document.

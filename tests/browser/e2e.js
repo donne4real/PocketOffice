@@ -20,8 +20,17 @@ window.T = {
   app(name) { document.querySelector('.app-tab[data-app=' + name + ']').click(); },
   key(el, key, opts = {}) { el.dispatchEvent(new KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, opts))); },
   saved: [],
-  fakeSave() { FS.save = async (o) => { T.saved.push(o); return { handle: null, downloaded: true }; }; },
+  fakeSave(fn) { FS.save = fn || (async (o) => { T.saved.push(o); return { handle: null, downloaded: true }; }); },
+  realSave() { FS.save = FS.__realSave; },
   fakeOpen(file) { FS.open = async () => file; },
+  // A picked file as FS.open describes one (storage.js: describe).
+  file(name, bytes, handle) { const dec = Util.decodeText(bytes); return { name, bytes, handle: handle || null, encoding: dec.encoding, text: async () => dec.text }; },
+  // The next Opens give this file. Puts the picker that was there back afterwards.
+  openWith(file) { FS.__realOpen = FS.__realOpen || FS.open; T.openCalls = 0; FS.open = async () => { T.openCalls++; return file; }; return () => { FS.open = FS.__realOpen; }; },
+  dlg() { const d = document.querySelector('#dialogRoot .dialog'); return d ? { title: d.querySelector('h3').textContent, body: d.querySelector('.dialog-body').textContent, el: d } : null; },
+  clickText(text) { const b = [...document.querySelectorAll('#dialogRoot .dialog button')].find(x => x.textContent.trim() === text); if (b) b.click(); return !!b; },
+  toasts() { return [...document.querySelectorAll('.toast')].map(t => t.textContent); },
+  tb(tool, title) { return document.querySelector('#' + tool + 'Toolbar .tb-btn[title^="' + title + '"]'); },
   cell(addr) { return document.querySelector('.calc-cell[data-addr="' + addr + '"]'); },
   async setCell(addr, raw) {
     T.cell(addr).click();
@@ -42,6 +51,43 @@ function check(name, ok, detail = '') { results.push({ name, ok: !!ok, detail })
   let b = await launch({ browser: BROWSER, profile: path.join(require('os').tmpdir(), 'pocketoffice-e2e-profile') });
   const load = async (url = BASE) => { await b.goto(url); await b.evaluate(HELPERS); await b.evaluate(`T.waitFor(() => document.querySelector('.calc-cell') && document.querySelector('#writerTabs .te-tab'))`); await b.evaluate('T.sleep(300)'); };
   const run = (fn) => b.evaluate('(' + fn.toString() + ')()');
+  // Real keys and clicks, sent through the browser itself. Synthetic events
+  // are not enough for undo, which is taken on `beforeinput`, or for focus,
+  // which a click is what gives.
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const KEYS = { Enter: ['Enter', 13], Tab: ['Tab', 9], Delete: ['Delete', 46], ArrowDown: ['ArrowDown', 40], ArrowUp: ['ArrowUp', 38], Escape: ['Escape', 27] };
+  // Symbols that share a key with another: sent as that key with Shift, the
+  // way a keyboard sends them ("!" as key code 33 would be Page Up).
+  const SHIFTED = { '!': ['1', 'Digit1', 49], '?': ['/', 'Slash', 191] };
+  // A letter goes as its uppercase key: code 97, the code of "a", is Numpad 1
+  // to Windows, and Ctrl+Numpad 1 is not Select all (Ctrl+Z and Ctrl+Y still
+  // worked, as the app handles those itself, by key name).
+  const tap = async (k, mods = 0, text) => {
+    const [key, code, vk] = SHIFTED[k] || [k, KEYS[k] ? KEYS[k][0] : 'Key' + k.toUpperCase(), KEYS[k] ? KEYS[k][1] : k.toUpperCase().charCodeAt(0)];
+    const down = { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers: mods };
+    if (text != null && !mods) { down.type = 'keyDown'; down.text = text; down.unmodifiedText = text; down.modifiers = SHIFTED[k] ? 8 : 0; }
+    await b.send('Input.dispatchKeyEvent', down);
+    await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers: down.modifiers });
+    await sleep(20);
+  };
+  const clickEl = async (selector, dx = 20, dy = 10) => {
+    const at = await b.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; const r = el.getBoundingClientRect(); return { x: Math.round(r.left + ${dx}), y: Math.round(r.top + ${dy}) }; })()`);
+    if (!at) throw new Error('nothing to click: ' + selector);
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y });
+    await b.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: at.x, y: at.y, button: 'left', clickCount: 1 });
+    await sleep(80);
+  };
+  const drag = async (x0, y0, x1, y1, steps = 6) => {
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0, y: y0 });
+    await b.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: x0, y: y0, button: 'left', clickCount: 1 });
+    for (let i = 1; i <= steps; i++) {
+      await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x0 + (x1 - x0) * i / steps, y: y0 + (y1 - y0) * i / steps, button: 'left', buttons: 1 });
+      await sleep(15);
+    }
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x1, y: y1, button: 'left', clickCount: 1 });
+    await sleep(60);
+  };
   try {
     await load();
 
@@ -654,6 +700,10 @@ function check(name, ok, detail = '') { results.push({ name, ok: !!ok, detail })
       return document.querySelectorAll('[id=toasts]').length === 1 && document.querySelectorAll('#toasts .toast').length > 0
         && !document.querySelector('.writer-doc [id], .writer-doc [name]') && !!document.querySelector('.writer-doc a');
     }));
+
+    // ---------- Tool fixes (v2.1.1 and v2.1.2) ----------
+    // With real keystrokes and clicks; ends with a freshly loaded page.
+    await require('./e2e-tools.js')({ b, run, check, tap, clickEl, drag, sleep, load });
 
     // ---------- Standalone build ----------
     await b.goto(BASE + 'PocketOffice-standalone.html');

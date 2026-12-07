@@ -16,18 +16,54 @@ const PdfTools = (() => {
   }
   const PL = () => window.PDFLib;   // pdf-lib exposes PDFLib global
 
+  // ---- Page space and display space ----
+  // Everything put on a page (text, a signature) is kept in page space: points
+  // measured from the page's bottom-left corner, the way a PDF stores them,
+  // on the page as it is stored. The user puts it in display space: measured
+  // from the top-left of the page as it is shown, turned as it was turned.
+  // (It used to be kept in display space and written into the file as if it
+  // were page space, so text put on a turned page came out in the wrong place
+  // and the wrong way round.) R is the angle the page is shown turned by;
+  // w × h is the size of the page as it is stored.
+  function toPage(dx, dy, w, h, R) {
+    switch (((R % 360) + 360) % 360) {
+      case 90:  return { x: dy, y: dx };
+      case 180: return { x: w - dx, y: dy };
+      case 270: return { x: w - dy, y: h - dx };
+      default:  return { x: dx, y: h - dy };
+    }
+  }
+  function toDisplay(x, y, w, h, R) {
+    switch (((R % 360) + 360) % 360) {
+      case 90:  return { x: y, y: x };
+      case 180: return { x: w - x, y: y };
+      case 270: return { x: h - y, y: w - x };
+      default:  return { x, y: h - y };
+    }
+  }
+  const norm = (deg) => ((deg % 360) + 360) % 360;
+
   // ---- state ----
   let pdfBytes = null;          // Uint8Array of the currently loaded PDF
   let pdfDoc = null;            // pdf.js PDFDocumentProxy (for rendering)
   let fileName = 'document.pdf';
   let zoom = 1.0;
+  let dirty = false;            // changed since it was opened or saved
+  let savedState = '';          // what the document looked like then
+  let renderSeq = 0;            // every run of renderAll has its own number
+  let docSeq = 0;               // counts the documents loaded in this session
   // Working page order: array of indices into the original pdfBytes.
   // (Deletions and reorders mutate this list; saves flatten it.)
   let pageOrder = [];
-  // Per-page overlays: annotations added on top. Each entry is an array
-  // of { kind:'text'|'image'|'draw', ... }. We render them into the saved PDF.
-  const overlays = {};          // overlays[origPageIndex] = [...]
-  const pageDims = new Map();   // origPageIndex -> { w, h } in PDF points (with rotation applied)
+  // What the user turned pages by, in degrees: turns[origPageIndex].
+  const turns = {};
+  // What was put on the pages, in page space:
+  // overlays[origPageIndex] = [{ kind: 'text' | 'draw', ... }]
+  const overlays = {};
+  // What the file says about each page: { w, h, rotate } as stored.
+  const pageFile = new Map();   // origPageIndex -> { w, h, rotate }
+  // Each page as it is shown at the moment: { w, h, rotate } (turned).
+  const pageShown = new Map();  // origPageIndex -> { w, h, rotate }
 
   const $ = (id) => document.getElementById(id);
 
@@ -50,6 +86,7 @@ const PdfTools = (() => {
 
   // ---- Open ----
   async function openFile() {
+    if (!await confirmDiscard('Open another PDF')) return;
     try {
       const f = await FS.open({
         accept: [{ description: 'PDF document', accept: { 'application/pdf': ['.pdf'] } }],
@@ -61,7 +98,7 @@ const PdfTools = (() => {
     }
   }
 
-  async function loadBytes(bytes, name) {
+  async function loadBytes(bytes, name, { dirty: isDirty = false } = {}) {
     await ensurePdfjs();
     pdfBytes = bytes;
     fileName = name || 'document.pdf';
@@ -69,32 +106,57 @@ const PdfTools = (() => {
     // could run script) in the bundled pdf.js 3.11 — see lib/VERSIONS.md.
     const task = pdfjsLib.getDocument({ data: bytes.slice(0), isEvalSupported: false });
     pdfDoc = await task.promise;
+    docSeq++;
     pageOrder = pdfDoc.numPages ? Array.from({ length: pdfDoc.numPages }, (_, i) => i) : [];
     for (const k of Object.keys(overlays)) delete overlays[k];
-    pageDims.clear();
+    for (const k of Object.keys(turns)) delete turns[k];
+    pageFile.clear(); pageShown.clear();
+    // Each page's size and turn as the file has it.
+    for (let i = 0; i < pageOrder.length; i++) {
+      const page = await pdfDoc.getPage(i + 1);
+      const vp = page.getViewport({ scale: 1, rotation: 0 });
+      pageFile.set(i, { w: vp.width, h: vp.height, rotate: page.rotate || 0 });
+    }
     zoom = 1.0;
+    showZoom();
     setControlsVisible(true);
     await renderAll();
     updatePageInfo();
+    setDirty(isDirty);
+    savedState = fingerprint();
     History.reset('pdf');
   }
 
   function closeDoc() {
-    pdfBytes = null; pdfDoc = null; pageOrder = [];
-    for (const k of Object.keys(overlays)) delete overlays[k];
-    pageDims.clear();
-    setControlsVisible(false);
-    $('pdfPages').innerHTML = '';
-    History.reset('pdf');
+    const doClose = () => {
+      pdfBytes = null; pdfDoc = null; pageOrder = [];
+      for (const k of Object.keys(overlays)) delete overlays[k];
+      for (const k of Object.keys(turns)) delete turns[k];
+      pageFile.clear(); pageShown.clear();
+      docSeq++;
+      setDirty(false);
+      setControlsVisible(false);
+      $('pdfPages').innerHTML = '';
+      History.reset('pdf');
+    };
+    if (!dirty) { doClose(); return; }
+    confirmDiscard('Close this PDF').then(ok => { if (ok) doClose(); });
   }
 
   // ---- Render ----
+  // Rebuilds the list of pages. Several things start a rebuild (a turn, a
+  // zoom, an undo) and each page takes a moment to render, so a second run
+  // can begin while a first is still going. Each run has a number: a run that
+  // finds another has started after it stops where it is. (It used to go on
+  // adding its pages to the new list, so the list showed pages twice.)
   async function renderAll() {
     if (!pdfDoc) return;
+    const run = ++renderSeq;
+    const order = [...pageOrder];
     const container = $('pdfPages');
     container.innerHTML = '';
-    for (let display = 0; display < pageOrder.length; display++) {
-      const origIdx = pageOrder[display];
+    for (let display = 0; display < order.length; display++) {
+      if (run !== renderSeq) return;
       const wrap = document.createElement('div');
       wrap.className = 'pdf-pagewrap';
       wrap.dataset.display = display;
@@ -110,22 +172,47 @@ const PdfTools = (() => {
         <button class="tb-btn icon-only" data-act="delete" title="Delete page" aria-label="Delete page">🗑</button>`;
       wrap.appendChild(bar);
       container.appendChild(wrap);
-      await renderPage(origIdx, canvas);
+      await renderPage(order[display], canvas);
+      // Superseded meanwhile? The newer run has cleared the list and is
+      // filling it: leave it to that one.
+      if (run !== renderSeq) return;
       // Wire bar buttons
       bar.querySelector('[data-act=up]').onclick = (e) => { e.stopPropagation(); movePage(display, -1); };
       bar.querySelector('[data-act=down]').onclick = (e) => { e.stopPropagation(); movePage(display, 1); };
       bar.querySelector('[data-act=rotate]').onclick = (e) => { e.stopPropagation(); rotatePage(display); };
       bar.querySelector('[data-act=delete]').onclick = (e) => { e.stopPropagation(); deletePage(display); };
-      if (display < pageOrder.length - 1) await new Promise(r => setTimeout(r, 0));
+      if (display < order.length - 1) await new Promise(r => setTimeout(r, 0));
     }
+  }
+
+  function rotationOf(origIdx) {
+    const f = pageFile.get(origIdx);
+    return norm((f ? f.rotate : 0) + (turns[origIdx] || 0));
+  }
+  const storedSize = (origIdx) => pageFile.get(origIdx) || { w: 612, h: 792, rotate: 0 };
+  // Between the page as it is shown now and the page as it is stored. (The
+  // maps need the stored size, which for a page turned 90° or 270° is not the
+  // size it is shown at.)
+  const fromDisplay = (origIdx, dx, dy) => {
+    const f = storedSize(origIdx);
+    return toPage(dx, dy, f.w, f.h, rotationOf(origIdx));
+  };
+  const toScreen = (origIdx, p) => {
+    const f = storedSize(origIdx);
+    return toDisplay(p.x, p.y, f.w, f.h, rotationOf(origIdx));
+  };
+  // The page as it is shown now: turned, with the size that goes with that.
+  function shownSize(origIdx) {
+    const f = storedSize(origIdx);
+    const rotate = rotationOf(origIdx);
+    return rotate % 180 ? { w: f.h, h: f.w, rotate } : { w: f.w, h: f.h, rotate };
   }
 
   async function renderPage(origIdx, canvas) {
     const page = await pdfDoc.getPage(origIdx + 1);
-    const meta = overlays['__meta_' + origIdx];
-    const rotation = ((page.rotate || 0) + (meta && meta.rotation ? meta.rotation : 0)) % 360;
+    const rotation = rotationOf(origIdx);
     const baseVp = page.getViewport({ scale: 1, rotation });
-    pageDims.set(origIdx, { w: baseVp.width, h: baseVp.height });
+    pageShown.set(origIdx, { w: baseVp.width, h: baseVp.height, rotate: rotation });
     const viewport = page.getViewport({ scale: 1.2 * zoom, rotation });
     const ctx = canvas.getContext('2d');
     canvas.width = viewport.width;
@@ -133,62 +220,69 @@ const PdfTools = (() => {
     canvas.style.width = viewport.width + 'px';
     canvas.style.height = viewport.height + 'px';
     await page.render({ canvasContext: ctx, viewport }).promise;
-    // Render overlays on top (text + images + drawings)
+    // Render overlays on top (text and drawings)
     renderOverlays(canvas, origIdx);
   }
 
   function renderOverlays(canvas, origIdx) {
-    const list = overlays[origIdx] || [];
-    if (!list.length) return;
+    const list = overlays[origIdx];
+    if (!list || !list.length) return;
+    const shown = pageShown.get(origIdx);
+    if (!shown) return;
     const ctx = canvas.getContext('2d');
-    const w = canvas.width, h = canvas.height;
-    // Per-page point dimensions (rotation-aware), so overlays land on the
-    // right spot for any page size, not just letter.
-    const dims = pageDims.get(origIdx) || { w: 612, h: 792 };
-    const sx = w / dims.w, sy = h / dims.h;
+    const sx = canvas.width / shown.w, sy = canvas.height / shown.h;
+    // A point of the page, at its place on the canvas.
+    const at = (p) => {
+      const d = toScreen(origIdx, p);
+      return { x: d.x * sx, y: d.y * sy };
+    };
     for (const o of list) {
       if (o.kind === 'text') {
+        const size = (o.size || 14) * sx;
+        const p = at(o);
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        // Text was written on the page as it was shown at the time (o.rotate).
+        // Turn the page since, and it turns with the page, like printed text.
+        ctx.rotate((shown.rotate - o.rotate) * Math.PI / 180);
         ctx.fillStyle = o.color || '#000000';
-        ctx.font = `${(o.size || 14) * sx}px Helvetica`;
-        ctx.textBaseline = 'top';
-        ctx.fillText(o.text, o.x * sx, o.y * sy);
-      } else if (o.kind === 'image') {
-        try {
-          const img = o._imgEl || (() => { const i = new Image(); i.src = o.dataUrl; o._imgEl = i; return i; })();
-          ctx.drawImage(img, o.x * sx, o.y * sy, o.w * sx, o.h * sy);
-        } catch (e) { /* ignore */ }
+        ctx.font = `${size}px Helvetica, Arial, sans-serif`;
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText(o.text, 0, 0);
+        ctx.restore();
       } else if (o.kind === 'draw') {
-        // o.points is array of {x,y} in PDF points; o.color, o.width
+        // o.points: [{ x, y }] in page space
         if (o.points.length < 2) continue;
         ctx.strokeStyle = o.color || '#000000';
-        ctx.lineWidth = (o.width || 2) * Math.min(sx, sy);
+        ctx.lineWidth = (o.width || 1.5) * Math.min(sx, sy);
         ctx.lineJoin = 'round'; ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(o.points[0].x * sx, o.points[0].y * sy);
-        for (let i = 1; i < o.points.length; i++) ctx.lineTo(o.points[i].x * sx, o.points[i].y * sy);
+        const first = at(o.points[0]);
+        ctx.moveTo(first.x, first.y);
+        for (let i = 1; i < o.points.length; i++) { const q = at(o.points[i]); ctx.lineTo(q.x, q.y); }
         ctx.stroke();
       }
     }
   }
-  function pageWidthPt() { return (pdfDoc && pdfDoc.getPage) ? 612 : 612; }   // approximate; refined per page
-  async function pageDimensions(origIdx) {
-    const page = await pdfDoc.getPage(origIdx + 1);
-    const vp = page.getViewport({ scale: 1 });
-    return { w: vp.width, h: vp.height };
-  }
-  function pageHeightPt() { return 792; }
 
-  // ---- Page operations (mutate pageOrder / overlays; re-render) ----
-  // ---------- Undo ----------
-  function pdfSnapshot() {
-    const snap = { pageOrder: [...pageOrder], overlays: Util.deepClone(overlays) };
-    History.snapshot('pdf', snap, (s) => {
-      pageOrder.length = 0; pageOrder.push(...s.pageOrder);
-      for (const k of Object.keys(overlays)) delete overlays[k];
-      Object.assign(overlays, Util.deepClone(s.overlays));
-      renderAll(); updatePageInfo();
-    });
+  // ---- Page operations (mutate pageOrder / turns / overlays; re-render) ----
+  const currentState = () => ({
+    pageOrder: [...pageOrder],
+    turns: { ...turns },
+    overlays: Util.deepClone(overlays),
+  });
+  // The document as a string, to tell whether it is still as it was saved.
+  const fingerprint = () => JSON.stringify(currentState());
+  function restoreState(s) {
+    pageOrder.length = 0; pageOrder.push(...s.pageOrder);
+    for (const k of Object.keys(turns)) delete turns[k];
+    Object.assign(turns, s.turns || {});
+    for (const k of Object.keys(overlays)) delete overlays[k];
+    Object.assign(overlays, Util.deepClone(s.overlays));
+    renderAll(); updatePageInfo();
+    setDirty(fingerprint() !== savedState);
   }
+  function pdfSnapshot() { History.snapshot('pdf', currentState(), restoreState); }
   function doUndo() { History.undo('pdf'); }
   function doRedo() { History.redo('pdf'); }
 
@@ -207,14 +301,11 @@ const PdfTools = (() => {
   }
   async function rotatePage(display) {
     pdfSnapshot();
-    // Rotation is applied as an overlay-stored transform; we keep it on the
-    // underlying original index so it survives reorder. Track via overlays metadata.
+    // A turn is kept with the page it was given to, so it survives reordering.
     const origIdx = pageOrder[display];
-    const meta = overlays['__meta_' + origIdx] = overlays['__meta_' + origIdx] || { rotation: 0 };
-    meta.rotation = (meta.rotation + 90) % 360;
-    // pdf.js can re-render with rotation via viewport rotation
+    turns[origIdx] = ((turns[origIdx] || 0) + 90) % 360;
     await renderAll(); markDirty();
-    UI.toast(`Rotated page ${display + 1} to ${meta.rotation}°`, 'success');
+    UI.toast(`Page ${display + 1} turned to ${rotationOf(origIdx)}°`, 'success');
   }
 
   function updatePageInfo() {
@@ -222,12 +313,82 @@ const PdfTools = (() => {
     if (el) el.textContent = `${pageOrder.length} page${pageOrder.length === 1 ? '' : 's'}`;
   }
 
-  function markDirty() {
-    if ($('pdfSaveBtn')) $('pdfSaveBtn').classList.add('primary');
+  function setDirty(v) {
+    dirty = !!v;
+    // The Save button shows a coloured edge while there is something to save.
+    if ($('pdfSaveBtn')) $('pdfSaveBtn').classList.toggle('needs-save', dirty);
+  }
+  function markDirty() { setDirty(true); }
+
+  // Opening, closing or merging over a PDF with unsaved changes loses them.
+  async function confirmDiscard(what) {
+    if (!dirty) return true;
+    return UI.confirm({
+      title: `${what}?`,
+      message: 'The changes made here — pages moved, turned or deleted, text and signatures put on them — are not saved in a file yet, and cannot be brought back.',
+      okText: 'Lose the changes', danger: true,
+    });
+  }
+
+  // ---- Building a file ----
+  // The given pages (by their place in the list) as they are shown now: in
+  // their order, turned as they were turned, with what was put on them.
+  async function buildPdf(places, bytes = pdfBytes) {
+    await Libs.need('pdflib');
+    const lib = PL();
+    const src = await lib.PDFDocument.load(bytes);
+    const out = await lib.PDFDocument.create();
+    const helv = await out.embedFont(lib.StandardFonts.Helvetica);
+    copyMetadata(src, out);
+    const state = { order: [...pageOrder], turns: { ...turns }, overlays: Util.deepClone(overlays) };
+    for (const place of places) {
+      const origIdx = state.order[place];
+      if (origIdx == null) continue;
+      const [copied] = await out.copyPages(src, [origIdx]);
+      const page = out.addPage(copied);
+      const rotate = norm(page.getRotation().angle + (state.turns[origIdx] || 0));
+      if (rotate) page.setRotation(lib.degrees(rotate));
+      for (const o of state.overlays[origIdx] || []) {
+        if (o.kind === 'text') {
+          // Written on the page as it was shown turned by o.rotate: in the
+          // page's own space it has to be turned back by as much, so that the
+          // viewer, which turns the whole page by that, shows it upright.
+          page.drawText(o.text, { x: o.x, y: o.y, size: o.size || 14, font: helv,
+            color: rgbOf(o.color), rotate: lib.degrees(norm(o.rotate || 0)) });
+        } else if (o.kind === 'draw' && o.points.length >= 2) {
+          const color = rgbOf(o.color), thickness = o.width || 1.5;
+          for (let i = 1; i < o.points.length; i++) {
+            page.drawLine({ start: { x: o.points[i - 1].x, y: o.points[i - 1].y },
+              end: { x: o.points[i].x, y: o.points[i].y }, thickness, color });
+          }
+        }
+      }
+    }
+    return out.save();
+  }
+  // What the file says about itself is taken over when its pages are rewritten.
+  // (The library fills in the producer and the modification date when it writes.)
+  function copyMetadata(src, out) {
+    const take = (get, set) => { const v = src[get](); if (v) out[set](v); };
+    take('getTitle', 'setTitle'); take('getAuthor', 'setAuthor');
+    take('getSubject', 'setSubject'); take('getCreator', 'setCreator');
+    // The file keeps the keywords as one string; the library writes them as a list.
+    const keywords = String(src.getKeywords() || '').split(',').map(s => s.trim()).filter(Boolean);
+    if (keywords.length) out.setKeywords(keywords);
+    const created = src.getCreationDate();
+    // None in the file: the library puts the moment of saving.
+    if (created) out.setCreationDate(created);
+  }
+  // '#rrggbb' as pdf-lib's rgb(); anything else is black.
+  function rgbOf(color) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(color || '').trim());
+    const n = m ? parseInt(m[1], 16) : 0;
+    return PL().rgb((n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255);
   }
 
   // ---- Merge ----
   async function mergePdfs() {
+    if (!await confirmDiscard('Merge other PDFs')) return;
     try {
       const files = await FS.open({
         accept: [{ description: 'PDF documents', accept: { 'application/pdf': ['.pdf'] } }],
@@ -237,13 +398,17 @@ const PdfTools = (() => {
       UI.toast(`Merging ${files.length} PDFs…`, 'info');
       await Libs.need('pdflib');
       const out = await PL().PDFDocument.create();
+      let first = null;
       for (const f of files) {
         const src = await PL().PDFDocument.load(f.bytes);
+        if (!first) first = src;
         const idxs = await out.copyPages(src, src.getPageIndices());
         idxs.forEach(p => out.addPage(p));
       }
+      if (first) copyMetadata(first, out);
       const saved = await out.save();
-      await loadBytes(saved, 'merged.pdf');
+      // The merged file is in no folder yet.
+      await loadBytes(saved, 'merged.pdf', { dirty: true });
       UI.toast(`Merged ${files.length} PDFs into ${pageOrder.length} pages`, 'success');
     } catch (e) {
       if (e.name !== 'AbortError') UI.toast('Merge failed: ' + (e.message || e), 'error');
@@ -257,30 +422,30 @@ const PdfTools = (() => {
     body.style.minWidth = '320px';
     body.innerHTML = `
       <p class="muted mb-10">Extract pages into a new PDF. Enter ranges like 1-3, 5, 8-10.</p>
-      <div class="row"><label>Pages</label><input type="text" id="splitRange" value="1-${pageOrder.length}"></div>
-      <p class="muted small m-0">Total pages: ${pageOrder.length}</p>`;
+      <div class="row"><label for="splitRange">Pages</label><input type="text" id="splitRange" value="1-${pageOrder.length}"></div>
+      <p class="muted small m-0">Total pages: ${pageOrder.length}. They come out as they are shown here, turns and all.</p>`;
     UI.dialog({
       title: 'Split / extract pages', body, okText: 'Extract',
       onOk: async () => {
         const spec = body.querySelector('#splitRange').value;
         const pages = parseRange(spec, pageOrder.length);
-        if (!pages.length) { UI.toast('No valid pages in range', 'err'); return false; }
-        await Libs.need('pdflib');
-        const src = await PL().PDFDocument.load(pdfBytes);
-        const out = await PL().PDFDocument.create();
-        // Map display page -> original index
-        const origIndices = pages.map(p => pageOrder[p - 1]).filter(i => i != null);
-        const copied = await out.copyPages(src, origIndices);
-        copied.forEach(p => out.addPage(p));
-        const saved = await out.save();
-        await FS.save({ name: fileName.replace(/\.pdf$/i, '') + '-extract.pdf', mime: 'application/pdf', bytes: saved, handle: null });
-        UI.toast(`Extracted ${pages.length} page${pages.length === 1 ? '' : 's'}`, 'success');
+        if (!pages.length) { UI.toast('No valid pages in range', 'error'); return false; }
+        try {
+          const saved = await buildPdf(pages.map(p => p - 1));
+          const name = (fileName.replace(/\.pdf$/i, '') || 'document') + '-extract.pdf';
+          await FS.save({ name, mime: 'application/pdf', bytes: saved, handle: null });
+          UI.toast(`Extracted ${pages.length} page${pages.length === 1 ? '' : 's'}`, 'success');
+        } catch (e) {
+          // A cancelled picker is not an error.
+          if (e.name !== 'AbortError') UI.toast('Extract failed: ' + (e.message || e), 'error');
+          return false;
+        }
       },
     });
   }
   function parseRange(spec, max) {
     const out = [];
-    for (const part of spec.split(/[,\s]+/)) {
+    for (const part of String(spec || '').split(/[,\s]+/)) {
       const m = /^(\d+)\s*-\s*(\d+)$/.exec(part);
       if (m) {
         let a = +m[1], b = +m[2];
@@ -294,40 +459,57 @@ const PdfTools = (() => {
     return [...new Set(out)];
   }
 
-  // ---- Add text overlay ----
+  // ---- Add text ----
   async function addTextOverlay() {
     if (!pdfBytes) { UI.toast('Open a PDF first', 'warn'); return; }
     const body = document.createElement('div');
     body.style.minWidth = '360px';
     body.innerHTML = `
-      <div class="row"><label>Text</label><input type="text" id="atText" placeholder="Type to add…"></div>
-      <div class="row"><label>Page</label><input type="number" id="atPage" value="1" min="1" max="${pageOrder.length}"></div>
-      <div class="row"><label>X (pt)</label><input type="number" id="atX" value="72"></div>
-      <div class="row"><label>Y (pt)</label><input type="number" id="atY" value="72"></div>
-      <div class="row"><label>Size</label><input type="number" id="atSize" value="14"></div>
-      <div class="row"><label>Color</label><input type="text" id="atColor" value="#000000"></div>
-      <p class="muted small mt-6">Coordinates are from the top-left corner in points (1/72 inch). Letter page is 612×792.</p>`;
+      <div class="row"><label for="atText">Text</label><input type="text" id="atText" placeholder="Type to add…"></div>
+      <div class="row"><label for="atPage">Page</label><input type="number" id="atPage" value="1" min="1" max="${pageOrder.length}"></div>
+      <div class="row"><label for="atX">X (pt)</label><input type="number" id="atX" value="72"></div>
+      <div class="row"><label for="atY">Y (pt)</label><input type="number" id="atY" value="72"></div>
+      <div class="row"><label for="atSize">Size</label><input type="number" id="atSize" value="14"></div>
+      <div class="row"><label for="atColor">Colour</label><input type="text" id="atColor" value="#000000"></div>
+      <p class="muted small mt-6" id="atHint"></p>`;
+    const hint = () => {
+      const page = clampPage(body.querySelector('#atPage').value);
+      const s = page ? shownSize(page - 1) : null;
+      body.querySelector('#atHint').textContent = s
+        ? `Page ${page} is shown ${Math.round(s.w)} × ${Math.round(s.h)} pt. X and Y are measured from its top-left corner, in points (1/72 inch).`
+        : 'There is no such page.';
+    };
+    body.querySelector('#atPage').addEventListener('input', hint);
+    hint();
     UI.dialog({
       title: 'Add text', body, okText: 'Add',
       onOk: async () => {
         const text = body.querySelector('#atText').value;
-        const page = +body.querySelector('#atPage').value;
+        const page = clampPage(body.querySelector('#atPage').value);
         if (!text) return false;
+        // The file's one font, Helvetica, covers Latin scripts only; other
+        // writing cannot be written, and the whole file would fail to save.
+        if (!Util.fitsEncoding(text, 'windows-1252')) {
+          UI.toast('This text has characters PDF Tools cannot write: its one font covers Latin scripts only. To put other writing on a PDF, print it with "Save as PDF".', 'error', 8000);
+          return false;
+        }
+        if (!page) { UI.toast('Invalid page', 'error'); return false; }
         const origIdx = pageOrder[page - 1];
-        if (origIdx == null) { UI.toast('Invalid page', 'err'); return false; }
+        const size = Math.max(1, +body.querySelector('#atSize').value || 14);
+        // The text's top-left corner as typed, to where its first line starts in the page (the base line, 0.8 of the size down).
+        const anchor = fromDisplay(origIdx, +body.querySelector('#atX').value || 0, (+body.querySelector('#atY').value || 0) + 0.8 * size);
         pdfSnapshot();
         overlays[origIdx] = overlays[origIdx] || [];
-        overlays[origIdx].push({
-          kind: 'text', text,
-          x: +body.querySelector('#atX').value,
-          y: +body.querySelector('#atY').value,
-          size: +body.querySelector('#atSize').value,
-          color: body.querySelector('#atColor').value,
-        });
+        overlays[origIdx].push({ kind: 'text', text, x: anchor.x, y: anchor.y, rotate: rotationOf(origIdx), size, color: body.querySelector('#atColor').value });
         await renderAll(); markDirty();
         UI.toast(`Added text to page ${page}`, 'success');
       },
     });
+  }
+  // A page number typed in a dialog, or 0 when there is no such page.
+  function clampPage(v) {
+    const n = Math.floor(+v);
+    return n >= 1 && n <= pageOrder.length ? n : 0;
   }
 
   // ---- Sign by drawing ----
@@ -338,142 +520,98 @@ const PdfTools = (() => {
     body.innerHTML = `
       <p class="muted mb-8">Draw your signature below, then place it on a page.</p>
       <canvas id="sigCanvas" width="400" height="160" class="sig-canvas"></canvas>
-      <div class="row mt-8"><label>Page</label><input type="number" id="sigPage" value="1" min="1" max="${pageOrder.length}"></div>
-      <div class="row"><label>X (pt)</label><input type="number" id="sigX" value="72"></div>
-      <div class="row"><label>Y (pt)</label><input type="number" id="sigY" value="72"></div>
-      <div class="row"><label>Width (pt)</label><input type="number" id="sigW" value="200"></div>`;
+      <div class="row"><label for="sigPage">Page</label><input type="number" id="sigPage" value="1" min="1" max="${pageOrder.length}"></div>
+      <div class="row"><label for="sigX">X (pt)</label><input type="number" id="sigX" value="72"></div>
+      <div class="row"><label for="sigY">Y (pt)</label><input type="number" id="sigY" value="72"></div>
+      <div class="row"><label for="sigW">Width (pt)</label><input type="number" id="sigW" value="200"></div>
+      <p class="muted small mt-6" id="sigHint"></p>`;
     const dlg = UI.dialog({ title: 'Sign (draw)', body, okText: 'Place signature', cancelText: 'Cancel' });
-    // Drawing
+    // Drawing. Every time the pen is put down a new stroke begins: the strokes
+    // were one long line, so lifting the pen drew a line to where it went down again.
     const canvas = body.querySelector('#sigCanvas');
     const ctx = canvas.getContext('2d');
     ctx.strokeStyle = '#111'; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
-    let drawing = false, last = null;
-    const pts = [];
+    const strokes = [];
+    let current = null, last = null;
     const pos = (e) => {
       const r = canvas.getBoundingClientRect();
-      const cx = (e.touches ? e.touches[0].clientX : e.clientX) - r.left;
-      const cy = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+      const t = e.touches ? e.touches[0] : e;
+      const cx = t.clientX - r.left, cy = t.clientY - r.top;
       return { x: cx * canvas.width / r.width, y: cy * canvas.height / r.height };
     };
-    const down = (e) => { e.preventDefault(); drawing = true; last = pos(e); pts.push(last); };
+    const down = (e) => { e.preventDefault(); current = [pos(e)]; strokes.push(current); last = current[0]; };
     const move = (e) => {
-      if (!drawing) return; e.preventDefault();
-      const p = pos(e); pts.push(p);
+      if (!current) return; e.preventDefault();
+      const p = pos(e); current.push(p);
       ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke();
       last = p;
     };
-    const up = () => { drawing = false; };
+    const up = () => { current = null; };
     canvas.addEventListener('mousedown', down); canvas.addEventListener('mousemove', move);
     canvas.addEventListener('mouseup', up); canvas.addEventListener('mouseleave', up);
     canvas.addEventListener('touchstart', down); canvas.addEventListener('touchmove', move); canvas.addEventListener('touchend', up);
+    const hint = () => {
+      const page = clampPage(body.querySelector('#sigPage').value);
+      const s = page ? shownSize(page - 1) : null;
+      body.querySelector('#sigHint').textContent = s
+        ? `Page ${page} is shown ${Math.round(s.w)} × ${Math.round(s.h)} pt. X and Y are measured from its top-left corner, in points (1/72 inch).`
+        : 'There is no such page.';
+    };
+    body.querySelector('#sigPage').addEventListener('input', hint);
+    hint();
     // Replace the OK handler
     dlg.el.querySelector('[data-act=ok]').onclick = async () => {
-      if (!pts.length) { UI.toast('Draw a signature first', 'warn'); return; }
-      const page = +body.querySelector('#sigPage').value;
+      const drawn = strokes.filter(s => s.length >= 2);
+      if (!drawn.length) { UI.toast('Draw a signature first', 'warn'); return; }
+      const page = clampPage(body.querySelector('#sigPage').value);
+      if (!page) { UI.toast('Invalid page', 'error'); return; }
       const origIdx = pageOrder[page - 1];
-      if (origIdx == null) { UI.toast('Invalid page', 'err'); return; }
-      // Convert canvas drawing into PDF-point-space strokes.
-      // Canvas is 400x160; we'll scale to the chosen width and preserve aspect.
-      const targetW = +body.querySelector('#sigW').value;
-      const targetH = targetW * (canvas.height / canvas.width);
-      const x0 = +body.querySelector('#sigX').value;
-      const y0 = +body.querySelector('#sigY').value;
+      // The drawing (canvas 400×160) is scaled to the chosen width, height in proportion.
+      const targetW = Math.max(1, +body.querySelector('#sigW').value || 200);
       const scale = targetW / canvas.width;
-      // Y in PDF coords from top-left (we render overlays top-left origin)
-      const stroke = pts.map(p => ({ x: x0 + p.x * scale, y: y0 + p.y * scale }));
+      const x0 = +body.querySelector('#sigX').value || 0, y0 = +body.querySelector('#sigY').value || 0;
       pdfSnapshot();
       overlays[origIdx] = overlays[origIdx] || [];
-      overlays[origIdx].push({ kind: 'draw', points: stroke, color: '#111111', width: 1.5 });
+      for (const stroke of drawn) {
+        overlays[origIdx].push({
+          kind: 'draw', color: '#111111', width: 1.5,
+          points: stroke.map(p => fromDisplay(origIdx, x0 + p.x * scale, y0 + p.y * scale)),
+        });
+      }
       dlg.close();
       await renderAll(); markDirty();
       UI.toast(`Signature placed on page ${page}`, 'success');
     };
   }
 
-  // ---- Save (flatten pageOrder + overlays into a new PDF) ----
+  // ---- Save (the pages as they are shown, into a new PDF) ----
   async function saveDoc() {
     if (!pdfBytes) { UI.toast('Nothing to save', 'warn'); return; }
+    const thisDoc = docSeq;
+    const bytes = pdfBytes, name = fileName, count = pageOrder.length;
     try {
       UI.toast('Building PDF…', 'info');
-      await Libs.need('pdflib');
-      const src = await PL().PDFDocument.load(pdfBytes);
-      const out = await PL().PDFDocument.create();
-      const helv = await out.embedFont(PL().StandardFonts.Helvetica);
-      // For each page in display order, copy it then apply overlays.
-      for (let display = 0; display < pageOrder.length; display++) {
-        const origIdx = pageOrder[display];
-        const [copied] = await out.copyPages(src, [origIdx]);
-        const page = out.addPage(copied);
-        // Apply rotation meta if any
-        const meta = overlays['__meta_' + origIdx];
-        if (meta && meta.rotation) {
-          page.setRotation(PL().degrees((page.getRotation().angle + meta.rotation) % 360));
-        }
-        // Apply overlays (text, image, draw)
-        const list = overlays[origIdx] || [];
-        const { width: PW, height: PH } = page.getSize();
-        for (const o of list) {
-          if (o.kind === 'text') {
-            const hex = (o.color || '#000000').replace('#','');
-            const r = parseInt(hex.substr(0,2),16)/255;
-            const g = parseInt(hex.substr(2,2),16)/255;
-            const b = parseInt(hex.substr(4,2),16)/255;
-            // pdf-lib uses bottom-left origin; our overlay uses top-left.
-            page.drawText(o.text, {
-              x: o.x, y: PH - o.y - (o.size || 14),
-              size: o.size || 14, font: helv,
-              color: PL().rgb(r, g, b),
-            });
-          } else if (o.kind === 'image') {
-            try {
-              const bytes = dataUrlToBytes(o.dataUrl);
-              const img = o.dataUrl.indexOf('image/png') >= 0
-                ? await out.embedPng(bytes)
-                : await out.embedJpg(bytes);
-              page.drawImage(img, { x: o.x, y: PH - o.y - o.h, width: o.w, height: o.h });
-            } catch (e) { /* ignore unsupported */ }
-          } else if (o.kind === 'draw' && o.points.length >= 2) {
-            const hex = (o.color || '#000000').replace('#','');
-            const r = parseInt(hex.substr(0,2),16)/255;
-            const g = parseInt(hex.substr(2,2),16)/255;
-            const b = parseInt(hex.substr(4,2),16)/255;
-            // Draw a series of thin rectangles between consecutive points (polyline).
-            for (let i = 1; i < o.points.length; i++) {
-              const a = o.points[i-1], b2 = o.points[i];
-              page.drawLine({
-                start: { x: a.x, y: PH - a.y },
-                end:   { x: b2.x, y: PH - b2.y },
-                thickness: o.width || 1.5,
-                color: PL().rgb(r, g, b),
-              });
-            }
-          }
-        }
-      }
-      const saved = await out.save();
-      const res = await FS.save({ name: fileName, mime: 'application/pdf', bytes: saved, handle: null });
-      if (res.handle && res.handle.name) fileName = res.handle.name;
-      UI.toast(`Saved ${fileName} (${pageOrder.length} pages)`, 'success');
-      // Reload from the saved bytes so further edits stack cleanly.
-      await loadBytes(saved, fileName);
+      const saved = await buildPdf(pageOrder.map((_, i) => i), bytes);
+      const res = await FS.save({ name, mime: 'application/pdf', bytes: saved, handle: null });
+      const savedAs = (res.handle && res.handle.name) || name;
+      UI.toast(`Saved ${savedAs} (${count} pages)`, 'success');
+      // Reload from the saved bytes so further edits stack cleanly — unless
+      // another file was opened while this one was being saved.
+      if (thisDoc === docSeq) await loadBytes(saved, savedAs);
     } catch (e) {
       if (e.name !== 'AbortError') UI.toast('Save failed: ' + (e.message || e), 'error');
     }
   }
 
-  function dataUrlToBytes(dataUrl) {
-    const b64 = dataUrl.split(',')[1];
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-
   // ---- Zoom ----
+  function showZoom() {
+    const el = $('pdfZoomInfo');
+    if (el) el.textContent = Math.round(zoom * 120) + '%';
+  }
   function zoomBy(delta) {
     zoom = Math.max(0.25, Math.min(4, +(zoom + delta).toFixed(2)));
     renderAll();
-    $('pdfZoomInfo').textContent = Math.round(zoom * 100) + '%';
+    showZoom();
   }
 
   // ---- Wire up ----
@@ -505,24 +643,27 @@ const PdfTools = (() => {
     $('pdfSaveBtn').onclick = saveDoc;
     if ($('pdfUndoBtn')) $('pdfUndoBtn').onclick = doUndo;
     if ($('pdfRedoBtn')) $('pdfRedoBtn').onclick = doRedo;
+    // Nothing keeps a PDF's changes but a saved file (the other tools remember
+    // their documents; this one holds a whole file in memory): ask before the
+    // page is closed with some.
+    window.addEventListener('beforeunload', (e) => {
+      if (!dirty) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
   }
 
   function boot() {
     wire();
-    History.registerCurrentSnapshot('pdf',
-      () => ({ pageOrder: [...pageOrder], overlays: Util.deepClone(overlays) }),
-      (s) => {
-        pageOrder.length = 0; pageOrder.push(...s.pageOrder);
-        for (const k of Object.keys(overlays)) delete overlays[k];
-        Object.assign(overlays, Util.deepClone(s.overlays));
-        renderAll(); updatePageInfo();
-      });
+    History.registerCurrentSnapshot('pdf', currentState, restoreState);
     History.reset('pdf');
     setControlsVisible(false);
   }
 
-  return { boot, undo: doUndo, redo: doRedo, parseRange };
+  return { boot, undo: doUndo, redo: doRedo, parseRange, toPage, toDisplay };
 })();
 
-// Node (unit tests) can load the pure page-range parser from this file.
-if (typeof module !== 'undefined' && module.exports) module.exports = { parseRange: PdfTools.parseRange };
+// Node (unit tests) can load the pure helpers from this file.
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { parseRange: PdfTools.parseRange, toPage: PdfTools.toPage, toDisplay: PdfTools.toDisplay };
+}

@@ -1,5 +1,5 @@
 ============================================================
-  PocketOffice v2.1.0 — how to run it on a restricted PC
+  PocketOffice v2.1.2 — how to run it on a restricted PC
 ============================================================
 
 WHAT IT IS
@@ -52,7 +52,8 @@ STEP 3 — Use it
       Calc          spreadsheet (with charts)
       Impress       slide presentations
       Text Editor   plain text / code
-      PDF Tools     open & view PDFs
+      PDF Tools     view, merge and split PDFs; rotate or
+                    delete pages; add text; sign by drawing
       Markdown      live-preview markdown editor
 
   * MULTIPLE DOCUMENTS: Writer, Calc, Impress and Text Editor
@@ -72,12 +73,15 @@ STEP 3 — Use it
     (Open… / Save / Save As…). Files go wherever you pick.
 
   * Everything also AUTOSAVES to the browser, so closing the
-    tab by accident loses nothing.
+    tab by accident loses nothing. (PDF Tools is the one
+    exception: a PDF and the changes made to it are kept only
+    by saving a file. PocketOffice asks before it drops them.)
 
   * Keyboard:  Alt+1..6 switches tools.
                Ctrl+Shift+T reopens a closed tab.
                Ctrl+Shift+D toggles dark mode.
                Ctrl+S saves the current document.
+               Ctrl+Z / Ctrl+Y undo / redo the last change.
 
 ------------------------------------------------------------
 TROUBLESHOOTING

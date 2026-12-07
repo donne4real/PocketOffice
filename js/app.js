@@ -66,7 +66,8 @@
         <li><b>PDF Tools</b> — view, merge, split, annotate, sign PDFs</li>
         <li><b>Markdown</b> — live-preview editor, print and HTML export</li>
       </ul>
-      <p class="muted tight">All documents autosave to your browser's storage.
+      <p class="muted tight">Documents in Writer, Calc, Impress, the Text Editor and Markdown autosave to your browser's storage.
+      What you do in PDF Tools is kept only by saving the file.
       Use the toolbar buttons to open and save real files, and the 🛟 button to back everything up.</p>
       <p class="muted spaced">Built with pdf.js, pdf-lib, jsPDF, SheetJS, docx, mammoth, PptxGenJS,
       Chart.js, marked and DOMPurify (all bundled locally — see lib/VERSIONS.md).</p>
@@ -156,8 +157,9 @@
     body.className = 'about-body';
     body.innerHTML = `
       <p>PocketOffice keeps your open documents in this browser's storage so they are still here next time.
-      That storage belongs to the browser: clearing browsing data, a profile reset or an IT clean-up removes it.</p>
-      <p><b>A backup is one .zip file</b> with everything from every tool, plus ordinary copies of each document.</p>
+      That storage belongs to the browser: clearing browsing data, a profile reset or an IT clean-up removes it.
+      PDF Tools keeps nothing: a PDF and the changes made to it are kept only by saving a file.</p>
+      <p><b>A backup is one .zip file</b> with everything PocketOffice keeps here, plus ordinary copies of each document.</p>
       <div class="menu-col">
         <button class="tb-btn primary justify-start" id="bkNow">💾 Back up all documents (.zip)</button>
         <button class="tb-btn justify-start" id="bkRestore">📂 Restore from a backup…</button>

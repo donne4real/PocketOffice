@@ -211,7 +211,7 @@ const Writer = (() => {
     // A toolbar command is an undo entry of its own (see armSnapshot): open
     // one now, while the document is still unchanged, so that the command's
     // own beforeinput event does not add a second entry for the same change.
-    if (cmd !== 'undo' && cmd !== 'redo') { undoArmed = false; armSnapshot(); startBurst(); }
+    if (cmd !== 'undo' && cmd !== 'redo') takeSnapshot();
     // document.execCommand is deprecated but still the only reliable way to
     // apply rich-text formatting in a contentEditable surface. Wrap it so
     // the tool degrades gracefully if the API is ever removed.
@@ -331,6 +331,7 @@ const Writer = (() => {
     sel.removeAllRanges();
     sel.addRange(r);
     markDirty();
+    endBurst();   // typing at once afterwards is its own undo step
   }
 
   // ----- Header & footer -----
@@ -486,8 +487,9 @@ const Writer = (() => {
       info.textContent = 'Found';
       return m;
     }
+    // The caller takes the undo entry: Replace all is one entry, not one per
+    // occurrence.
     function replaceRange(r) {
-      takeSnapshot();
       r.deleteContents();
       const t = document.createTextNode(replInp.value);
       r.insertNode(t);
@@ -500,7 +502,9 @@ const Writer = (() => {
       if (!findInp.value) return;
       // Replace what Find selected, if it is still selected; otherwise find first.
       if (sel.rangeCount && editor.contains(sel.anchorNode) && sel.toString().toLowerCase() === findInp.value.toLowerCase()) {
+        takeSnapshot();
         replaceRange(sel.getRangeAt(0));
+        endBurst();   // one entry for the replacement
       }
       findNext();
     }
@@ -514,6 +518,7 @@ const Writer = (() => {
         count++;
         from = m.start + replInp.value.length;
       }
+      endBurst();   // typing at once afterwards is its own undo step
       info.textContent = `Replaced ${count} occurrence${count === 1 ? '' : 's'}`;
     }
     body.querySelector('#frNext').onclick = findNext;
@@ -549,8 +554,7 @@ const Writer = (() => {
     const d = activeDoc();
     editor.innerHTML = d.html || '<p><br></p>';
     fixPageBreaks();
-    undoArmed = false;   // a fresh tab starts a fresh undo burst
-    clearTimeout(undoTimer);
+    endBurst();   // a fresh tab starts a fresh undo entry
     // Initialize undo once per document — switching tabs must NOT wipe a
     // doc's accumulated undo stack, so guard with a per-doc flag.
     if (!d.historyReady) {
@@ -570,7 +574,7 @@ const Writer = (() => {
     const doClose = () => {
       // Park the closed doc for Ctrl+Shift+T reopen (content snapshot first).
       d.html = d.id === activeId ? editor.innerHTML : d.html;
-      closedDocs.unshift({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '' });
+      closedDocs.unshift({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '', encoding: d.encoding || null });
       if (closedDocs.length > 10) closedDocs.length = 10;
       docs.splice(i, 1);
       if (activeId === id) {
@@ -594,7 +598,7 @@ const Writer = (() => {
   function reopenDoc() {
     if (!closedDocs.length) { UI.toast('No recently closed documents', 'info'); return; }
     const d = closedDocs.shift();
-    docs.push({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '' });
+    docs.push({ id: d.id, name: d.name, handle: d.handle, dirty: d.dirty, html: d.html, header: d.header || '', footer: d.footer || '', encoding: d.encoding || null, rev: 0 });
     activateDoc(d.id);
     autosaveSoon();
     UI.toast(`Reopened ${d.name}`, 'success');
@@ -626,7 +630,7 @@ const Writer = (() => {
       d.name = name; d.handle = handle; d.dirty = false;
       d.header = header; d.footer = footer; d.encoding = encoding;
       History.reset(docKey());
-      undoArmed = false;   // typing into the opened file starts a fresh undo entry
+      endBurst();   // typing into the opened file starts a fresh undo entry
       updateName(); renderTabs(); autosaveSoon(); updateStatus();
     } else {
       addDoc({ name, handle, html, header, footer, encoding });
@@ -719,23 +723,32 @@ const Writer = (() => {
       if (ext === 'docx' || ext === 'doc') return await saveWord(d, asNew, ext);
       // Everything else defaults to .html, which round-trips losslessly.
       const outName = (ext === 'html' || ext === 'htm' || ext === 'txt') ? d.name : stripExt(d.name) + '.html';
-      let content, mime, encoding = 'utf-8';
+      let content, mime, out;
       if (outName.endsWith('.txt')) {
         content = editor.innerText;
         mime = 'text/plain';
-        // A file that was not UTF-8 is written back in its own encoding.
-        encoding = d.encoding || 'utf-8';
+        // A text file is written back in the encoding it was opened in; one
+        // saved under a new name (Save As…) is UTF-8.
+        out = Util.encodeForSave(content, asNew ? 'utf-8' : (d.encoding || 'utf-8'));
       } else {
         content = htmlFile(stripExt(d.name), d);
         mime = 'text/html';
+        out = Util.encodeForSave(content, 'utf-8');
       }
+      const bytes = out.bytes;
       // The file gets the document as it is now. Should the document change
       // while the save is still waiting (on a permission prompt, say), it
       // must not be shown as saved: afterSave compares the edit count.
-      const bytes = Util.encodeText(content, encoding);
       const rev = d.rev;
       const sameFile = outName === d.name;
       const res = await FS.save({ name: outName, mime, bytes, handle: asNew || !sameFile ? null : d.handle });
+      // A character the file's old encoding has no byte for (see
+      // Util.encodeForSave): the file is UTF-8 from now on. Say so: it is a
+      // change to the file the user did not ask for.
+      if (out.changed) {
+        UI.toast(`Saved as UTF-8: the file was ${Util.encodingName(d.encoding)}, which cannot hold every character in it now.`, 'warn', 7000);
+      }
+      d.encoding = out.encoding;
       afterSave(d, res, outName, rev);
     } catch (e) {
       if (e.name !== 'AbortError') UI.toast('Save failed: ' + e.message, 'error');
@@ -829,11 +842,13 @@ const Writer = (() => {
     // Text that the PDF fonts cannot draw would go into the file as garbage.
     const bad = DocExport.unsupportedText(data.blocks, info);
     if (bad.length) {
+      const shown = bad.slice(0, 8).join(', ');
       const ok = await UI.confirm({
         title: 'Some characters cannot go into this PDF',
         message: 'The document has text that PocketOffice cannot put into a PDF, because its bundled fonts cover ' +
-          'Latin scripts only — for example: ' + bad.slice(0, 6).join('  ') + (bad.length > 6 ? ' …' : '') +
-          '. It would come out as garbage. For a faithful PDF, use Print and choose "Save as PDF" there.',
+          'Latin scripts only. These characters would come out as garbage: ' + shown +
+          (bad.length > 8 ? `, and ${bad.length - 8} more` : '') +
+          '. For a faithful PDF, use Print and choose "Save as PDF" there.',
         okText: 'Export anyway', cancelText: 'Cancel',
       });
       if (!ok) return false;
@@ -925,13 +940,6 @@ const Writer = (() => {
   }
   // An edit of its own (a toolbar command, a replacement, a page break):
   // one entry holding the document as it is now.
-  function scheduleSnapshot() {
-    clearTimeout(undoTimer);
-    undoTimer = setTimeout(() => { undoArmed = false; }, 600);
-    if (undoArmed) return;
-    undoArmed = true;
-    History.snapshot(docKey(), undoState(), restoreState);
-  }
   function takeSnapshot() { undoArmed = false; armSnapshot(); startBurst(); }
   function armSnapshot() {
     if (undoArmed) return;
@@ -942,8 +950,19 @@ const Writer = (() => {
     clearTimeout(undoTimer);
     undoTimer = setTimeout(() => { undoArmed = false; }, 600);
   }
-  function doUndo() { History.undo(docKey()); }
-  function doRedo() { History.redo(docKey()); }
+  // After an undo or a redo the next change is a new entry, even when it
+  // comes at once: that entry is what clears the redo branch, so typing on
+  // must not be able to "redo" over it.
+  function endBurst() { clearTimeout(undoTimer); undoArmed = false; }
+  // One Ctrl+Z is one visible step. The entries hold the document as it was
+  // before each change, so after "undo, change, undo" the next entry holds
+  // what is already showing; such an entry is stepped over.
+  function step(where) {
+    const html = editor.innerHTML;
+    do { History[where](docKey()); } while (editor.innerHTML === html && History.can(docKey())[where]);
+  }
+  function doUndo() { endBurst(); step('undo'); }
+  function doRedo() { endBurst(); step('redo'); }
 
   // ----- Dirty + autosave -----
   function markDirty() {
@@ -990,11 +1009,15 @@ const Writer = (() => {
         id: d.id, name: d.name, dirty: d.dirty, handle: d.handle || null,
         html: d.id === activeId ? editor.innerHTML : d.html,
         header: d.header || '', footer: d.footer || '',
+        // How a plain-text file was encoded: it is saved back that way.
+        encoding: d.encoding || null,
       })),
     };
     try {
-      await Util.saveWithHandles('writer:docs', record,
+      const saved = await Util.saveWithHandles('writer:docs', record,
         (r) => Object.assign({}, r, { docs: r.docs.map(d => Object.assign({}, d, { handle: null })) }));
+      // false: another window of PocketOffice owns the stored documents.
+      if (saved === false) return;
       const el = $('statusAutosave');
       if (el) {
         const t = new Date().toLocaleTimeString();
@@ -1006,7 +1029,7 @@ const Writer = (() => {
   // Called when the page is being hidden or closed: write any pending
   // autosave now rather than losing the last 800 ms of typing.
   function flush(force) {
-    if (force || autosaveTimer) autosaveNow();
+    if (force || autosaveTimer) return autosaveNow();
   }
 
   // ----- Toolbar state (active buttons) -----
@@ -1052,7 +1075,10 @@ const Writer = (() => {
       newTitle: 'New document',
     });
 
-    editor.addEventListener('input', () => { scheduleSnapshot(); markDirty(); });
+    // beforeinput: the undo entry is the document as it was BEFORE the change
+    // (see "Undo" above). `input` only marks the document as changed.
+    editor.addEventListener('beforeinput', () => { armSnapshot(); startBurst(); });
+    editor.addEventListener('input', () => markDirty());
     editor.addEventListener('keyup', updateToolbarState);
     editor.addEventListener('mouseup', updateToolbarState);
 
@@ -1089,6 +1115,8 @@ const Writer = (() => {
             html: s.html || '<p><br></p>',
             header: typeof s.header === 'string' ? s.header.slice(0, 200) : '',
             footer: typeof s.footer === 'string' ? s.footer.slice(0, 200) : '',
+            encoding: typeof s.encoding === 'string' ? s.encoding.slice(0, 32) : null,
+            rev: 0,
           });
         });
         // Continue numbering after the highest id in use (not the tab count).

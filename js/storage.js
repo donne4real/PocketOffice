@@ -346,11 +346,17 @@ const FS = (() => {
   // What a picked file looks like to the tools. `text` decodes with the file's
   // own encoding (File.text() always assumes UTF-8) and `encoding` names it,
   // so a file that was not UTF-8 can be saved back the way it was.
+  // Both come from one decoding, done on first use: whether a file without a
+  // byte-order mark is UTF-8 or Windows-1252 is only known once it has been
+  // read through (it used to report the guess made from the first bytes).
   async function describe(f, handle) {
     const bytes = new Uint8Array(await f.arrayBuffer());
-    const encoding = Util.sniffEncoding(bytes);
-    return { name: f.name, bytes, encoding, handle: handle || null,
-      text: () => Promise.resolve(Util.decodeText(bytes, encoding).text) };
+    const sniffed = Util.sniffEncoding(bytes);
+    let decoded = null;
+    const read = () => decoded || (decoded = Util.decodeText(bytes, sniffed));
+    return { name: f.name, bytes, handle: handle || null,
+      get encoding() { return read().encoding; },
+      text: () => Promise.resolve(read().text) };
   }
 
   // Open: returns { name, text, bytes, encoding, handle }
@@ -649,7 +655,9 @@ const History = (() => {
     }
     return st;
   }
-  const sizeOf = (state) => typeof state === 'string' ? state.length : 0;
+  // Writer's entries are { html, caret }; older tools store a plain string.
+  const sizeOf = (state) => typeof state === 'string' ? state.length
+    : state && typeof state.html === 'string' ? state.html.length : 0;
   function trim(s) {
     while (s.undo.length > 1 && (s.undo.length > MAX || s.bytes > MAX_CHARS)) {
       const removed = s.undo.shift();
@@ -816,19 +824,23 @@ const Util = (() => {
   // Inverse of decodeText. A character the encoding has no byte for becomes
   // '?', as a Windows program would show it, rather than an error.
   let cp1252 = null;
+  function cp1252Map() {
+    // Ask the browser's own decoder which character each byte means, so the
+    // two can never disagree.
+    if (!cp1252) {
+      cp1252 = new Map();
+      const dec = new TextDecoder('windows-1252');
+      for (let i = 0x80; i <= 0xFF; i++) { const ch = dec.decode(Uint8Array.of(i)); if (ch.length === 1) cp1252.set(ch, i); }
+    }
+    return cp1252;
+  }
   function encodeText(text, encoding = 'utf-8') {
     if (encoding === 'windows-1252') {
-      // Ask the browser's own decoder which character each byte means, so the
-      // two can never disagree.
-      if (!cp1252) {
-        cp1252 = new Map();
-        const dec = new TextDecoder('windows-1252');
-        for (let i = 0x80; i <= 0xFF; i++) { const ch = dec.decode(Uint8Array.of(i)); if (ch.length === 1) cp1252.set(ch, i); }
-      }
+      const map = cp1252Map();
       const out = new Uint8Array(text.length);
       for (let i = 0; i < text.length; i++) {
         const c = text.charCodeAt(i);
-        out[i] = c < 0x80 ? c : (cp1252.get(text[i]) ?? 0x3F);
+        out[i] = c < 0x80 ? c : (map.get(text[i]) ?? 0x3F);
       }
       return out;
     }
@@ -849,7 +861,34 @@ const Util = (() => {
     out.set(utf8, 3);
     return out;
   }
-  return { bytesToBase64, deepClone, nextSeq, safeColor, safeNum, saveWithHandles, sniffEncoding, decodeText, encodeText };
+  // Whether every character of a text has a byte in that encoding.
+  function fitsEncoding(text, encoding = 'utf-8') {
+    if (encoding !== 'windows-1252') return true;
+    const map = cp1252Map();
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c < 0x80) continue;
+      // The C1 control characters (which Windows-1252 leaves undefined) and
+      // the halves of an emoji are among those it has no byte for.
+      if (c < 0xA0 || !map.has(text[i])) return false;
+    }
+    return true;
+  }
+  // The bytes to write a text back with, in the encoding it was read in. A
+  // character that encoding has no byte for (an emoji in a Windows-1252 file)
+  // would come out as '?', so the file is then written as UTF-8 instead:
+  // changed says so, and the caller tells the user.
+  function encodeForSave(text, encoding = 'utf-8') {
+    if (!fitsEncoding(text, encoding)) return { bytes: encodeText(text, 'utf-8'), encoding: 'utf-8', changed: true };
+    return { bytes: encodeText(text, encoding), encoding, changed: false };
+  }
+  // An encoding as it is named in a message to the user.
+  const encodingName = (encoding) => ({
+    'windows-1252': 'Windows-1252', 'utf-16le': 'UTF-16', 'utf-16be': 'UTF-16',
+    'utf-8-bom': 'UTF-8 with a byte-order mark',
+  }[encoding] || 'UTF-8');
+  return { bytesToBase64, deepClone, nextSeq, safeColor, safeNum, saveWithHandles,
+    sniffEncoding, decodeText, encodeText, encodeForSave, fitsEncoding, encodingName };
 })();
 
 /* --------------------------------------------------------------------------

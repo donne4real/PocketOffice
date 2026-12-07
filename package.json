@@ -1,6 +1,6 @@
 {
   "name": "pocketoffice",
-  "version": "2.1.0",
+  "version": "2.1.2",
   "private": true,
   "description": "Office suite that runs in the browser from a folder — no install, no build step. This file only holds developer scripts; the app has no npm dependencies.",
   "license": "MIT",
