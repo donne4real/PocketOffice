@@ -1967,6 +1967,144 @@ const Calc = (() => {
     UI.toast('Conditional formats cleared', 'info', 1800);
   }
 
+  // ---------- Pivot table (basic) ----------
+  function pivotTableDialog() {
+    const ub = usedBounds();
+    const defaultRange = sel && sel.c1 != null ? rangeLabel(sel) : (ub ? rangeLabel(ub) : 'A1:D20');
+    const body = document.createElement('div');
+    body.innerHTML = `
+      <div class="row"><label>Source range</label><input id="pvRange" class="tb-input" value="${defaultRange}" style="flex:1" /></div>
+      <div class="row"><label>Row field (column)</label><input id="pvRow" class="tb-input" value="A" style="flex:1" placeholder="e.g. A" /></div>
+      <div class="row"><label>Column field (optional)</label><input id="pvCol" class="tb-input" value="" style="flex:1" placeholder="e.g. B" /></div>
+      <div class="row"><label>Value field</label><input id="pvVal" class="tb-input" value="" style="flex:1" placeholder="e.g. C" /></div>
+      <div class="row"><label>Aggregation</label>
+        <select id="pvAgg"><option value="sum">Sum</option><option value="count">Count</option><option value="avg">Average</option></select></div>
+      <p class="muted small">First row of the source range is treated as a header. Creates a new sheet with the pivot result.</p>
+    `;
+    UI.linkLabels(body);
+    UI.dialog({
+      title: 'Pivot table',
+      body,
+      okText: 'Create',
+      onOk: () => {
+        const range = body.querySelector('#pvRange').value.trim();
+        const rng = parseRangeSpec(range);
+        if (!rng) { UI.toast('Invalid range', 'err'); return false; }
+        const rowCol = colIndex(body.querySelector('#pvRow').value.trim().toUpperCase());
+        const colColRaw = body.querySelector('#pvCol').value.trim().toUpperCase();
+        const colCol = colColRaw ? colIndex(colColRaw) : -1;
+        const valCol = colIndex(body.querySelector('#pvVal').value.trim().toUpperCase());
+        const agg = body.querySelector('#pvAgg').value;
+        if (rowCol < rng.c1 || rowCol > rng.c2 || valCol < rng.c1 || valCol > rng.c2) {
+          UI.toast('Fields must be within the source range', 'err'); return false;
+        }
+        if (colCol !== -1 && (colCol < rng.c1 || colCol > rng.c2)) {
+          UI.toast('Column field must be within the source range', 'err'); return false;
+        }
+        // Read source
+        const rows = [];
+        for (let r = rng.r1; r <= rng.r2; r++) {
+          const row = [];
+          for (let c = rng.c1; c <= rng.c2; c++) {
+            const cell = data[keyOf(c, r)];
+            row.push(cell ? (cell.value != null ? cell.value : rawOf(keyOf(c, r))) : '');
+          }
+          rows.push(row);
+        }
+        const header = rows[0];
+        const dataRows = rows.slice(1);
+        const ri = rowCol - rng.c1, vi = valCol - rng.c1;
+        const ci = colCol === -1 ? -1 : colCol - rng.c1;
+
+        const rowLabels = [];
+        const rowSet = new Set();
+        const colSet = new Set();
+        for (const r of dataRows) {
+          const rl = String(r[ri] ?? '');
+          if (!rowSet.has(rl)) { rowSet.add(rl); rowLabels.push(rl); }
+          if (ci !== -1) {
+            const cl = String(r[ci] ?? '');
+            colSet.add(cl);
+          }
+        }
+        const colLabels = ci === -1 ? [] : [...colSet];
+
+        // aggregate
+        const aggMap = new Map(); // rowLabel -> Map(colLabel -> {sum,count})
+        for (const rl of rowLabels) aggMap.set(rl, new Map());
+        for (const r of dataRows) {
+          const rl = String(r[ri] ?? '');
+          const cl = ci === -1 ? '' : String(r[ci] ?? '');
+          const v = r[vi];
+          const num = typeof v === 'number' ? v : parseFloat(v);
+          const m = aggMap.get(rl);
+          if (!m.has(cl)) m.set(cl, { sum: 0, count: 0 });
+          const acc = m.get(cl);
+          acc.count++;
+          if (!isNaN(num)) acc.sum += num;
+        }
+        function aggVal(acc) {
+          if (agg === 'count') return acc.count;
+          if (agg === 'avg') return acc.count ? acc.sum / acc.count : 0;
+          return acc.sum;
+        }
+
+        // Build new sheet data
+        const d = Object.create(null);
+        let r = 0;
+        // header row
+        d[keyOf(0, r)] = { raw: ci === -1 ? (header[ri] || 'Row') : '' };
+        if (ci === -1) {
+          d[keyOf(1, r)] = { raw: agg };
+        } else {
+          d[keyOf(0, r)] = { raw: header[ri] || 'Row' };
+          colLabels.forEach((cl, i) => { d[keyOf(i + 1, r)] = { raw: cl }; });
+          d[keyOf(colLabels.length + 1, r)] = { raw: 'Total' };
+        }
+        r++;
+        for (const rl of rowLabels) {
+          d[keyOf(0, r)] = { raw: rl };
+          const m = aggMap.get(rl);
+          let total = 0;
+          if (ci === -1) {
+            const acc = m.get('');
+            const v = acc ? aggVal(acc) : 0;
+            d[keyOf(1, r)] = { raw: String(v) };
+          } else {
+            colLabels.forEach((cl, i) => {
+              const acc = m.get(cl);
+              const v = acc ? aggVal(acc) : 0;
+              total += v;
+              d[keyOf(i + 1, r)] = { raw: String(v) };
+            });
+            d[keyOf(colLabels.length + 1, r)] = { raw: String(total) };
+          }
+          r++;
+        }
+        // total row
+        if (ci !== -1 && rowLabels.length) {
+          d[keyOf(0, r)] = { raw: 'Total' };
+          let grand = 0;
+          colLabels.forEach((cl, i) => {
+            let colTotal = 0;
+            for (const rl of rowLabels) {
+              const acc = aggMap.get(rl).get(cl);
+              if (acc) colTotal += aggVal(acc);
+            }
+            grand += colTotal;
+            d[keyOf(i + 1, r)] = { raw: String(colTotal) };
+          });
+          d[keyOf(colLabels.length + 1, r)] = { raw: String(grand) };
+        }
+
+        const sheet = addSheetRaw({ name: 'Pivot', data: d, charts: [], condRules: [] });
+        activateSheet(sheet.id);
+        markDirty();
+        UI.toast('Pivot table created', 'success', 2000);
+      },
+    });
+  }
+
   function buildToolbar() {
     const tb = $('calcToolbar');
     tb.innerHTML = '';
@@ -1988,6 +2126,8 @@ const Calc = (() => {
     tb.appendChild(sep());
     tb.appendChild(btn('🎨 Cond. format', condFormatDialog, 'Add conditional formatting rule'));
     tb.appendChild(btn('🧹 Clear CF', clearCondFormats, 'Remove all conditional formats'));
+    tb.appendChild(sep());
+    tb.appendChild(btn('📊 Pivot', pivotTableDialog, 'Create a pivot table from a range'));
 
     tb.appendChild(sep());
     tb.appendChild(btn('📉 Chart', () => addChartDialog(), 'Create a chart from a cell range'));
