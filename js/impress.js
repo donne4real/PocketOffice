@@ -317,6 +317,44 @@ const Impress = (() => {
     });
   }
 
+  const THEMES = [
+    { name: 'Default', bg: '#ffffff', title: '#1a3a6c', body: '#333333' },
+    { name: 'Dark', bg: '#1e1e2e', title: '#ffffff', body: '#d0d0d0' },
+    { name: 'Ocean', bg: '#0b3c5d', title: '#ffffff', body: '#a7d5f2' },
+    { name: 'Sunset', bg: '#2d1b2d', title: '#ffb347', body: '#f2d39b' },
+    { name: 'Forest', bg: '#1b3a2d', title: '#a8e6a3', body: '#d6f5d6' },
+    { name: 'Minimal', bg: '#f5f5f5', title: '#111111', body: '#444444' },
+  ];
+  function applyTheme() {
+    const body = document.createElement('div');
+    body.innerHTML = '<div class="row"><label>Theme</label><select id="themeSel">' +
+      THEMES.map(t => '<option value="' + t.name + '">' + t.name + '</option>').join('') +
+      '</select></div><p class="muted small">Applies background and text colors to every slide.</p>';
+    UI.linkLabels(body);
+    UI.dialog({
+      title: 'Apply theme',
+      body,
+      okText: 'Apply',
+      onOk: () => {
+        const name = body.querySelector('#themeSel').value;
+        const t = THEMES.find(x => x.name === name);
+        if (!t) return;
+        snapshot();
+        for (const sl of slides) {
+          sl.bg = t.bg;
+          for (const el of (sl.elements || [])) {
+            if (el.kind === 'text') {
+              if (el.fontSize >= 24) el.color = t.title;
+              else el.color = t.body;
+            }
+          }
+        }
+        renderCanvas(); renderSlideList(); markDirty();
+        UI.toast('Theme applied: ' + name, 'success', 2000);
+      },
+    });
+  }
+
   function buildToolbar() {
     const tb = $('impressToolbar');
     tb.innerHTML = '';
@@ -343,6 +381,7 @@ const Impress = (() => {
     bg.style.width = '34px'; bg.style.height = '30px'; bg.style.padding = '0'; bg.style.border = '1px solid var(--border)'; bg.style.borderRadius = '6px';
     bg.onchange = () => { snapshot(); slides[current].bg = bg.value; renderCanvas(); renderSlideList(); markDirty(); };
     tb.appendChild(bg);
+    tb.appendChild(btn('🎨 Theme', applyTheme, 'Apply a theme to all slides'));
     tb.appendChild(sep());
     tb.appendChild(btn('▶ Present', startPresent, 'Present (Esc to exit)', true));
     tb.appendChild(btn('💾 Save', saveJson, 'Save deck (.json) — re-openable later'));
