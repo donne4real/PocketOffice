@@ -223,7 +223,10 @@ const Calc = (() => {
         <select id="chType">
           <option value="bar">Bar</option>
           <option value="line">Line</option>
+          <option value="area">Area (filled line)</option>
           <option value="pie">Pie</option>
+          <option value="doughnut">Doughnut</option>
+          <option value="radar">Radar</option>
         </select></div>
       <div class="row"><label>Data range</label><input type="text" id="chRange" placeholder="e.g. A1:B5"></div>
       <div class="row"><label>Title</label><input type="text" id="chTitle" placeholder="(optional)"></div>
@@ -299,9 +302,12 @@ const Calc = (() => {
         datasets.push({
           label: '' + (rows[0] ? (rows[0][s] ?? `Series ${s}`) : `Series ${s}`),
           data: rows.slice(1).map(row => Number(row[s]) || 0),
-          backgroundColor: chart.type === 'pie'
+          backgroundColor: chart.type === 'pie' || chart.type === 'doughnut'
             ? rows.slice(1).map((_, i) => palette[i % palette.length])
             : palette[(s - 1) % palette.length],
+          borderColor: palette[(s - 1) % palette.length],
+          fill: chart.type === 'area',
+          tension: 0.25,
         });
       }
       // For pie, labels come from the first column of data rows (skip header).
@@ -315,7 +321,7 @@ const Calc = (() => {
     const palette = ['#1668e6'];
     return {
       labels,
-      datasets: [{ label: '', data: rows.map(row => Number(row[0]) || 0), backgroundColor: palette[0] }],
+      datasets: [{ label: '', data: rows.map(row => Number(row[0]) || 0), backgroundColor: palette[0], borderColor: palette[0], fill: chart.type === 'area', tension: 0.25 }],
     };
   }
 
@@ -381,16 +387,24 @@ const Calc = (() => {
     if (typeof Chart === 'undefined') return;
     const { labels, datasets } = readChartData(chart);
     if (canvas._chart) canvas._chart.destroy();
+    const t = chart.type === 'area' ? 'line' : chart.type;
+    const isCircular = t === 'pie' || t === 'doughnut';
+    const isRadar = t === 'radar';
     canvas._chart = new Chart(canvas.getContext('2d'), {
-      type: chart.type,
+      type: t,
       data: { labels, datasets },
       options: {
         responsive: true, maintainAspectRatio: false,
-        plugins: { legend: { labels: { color: getCssVar('--text') } } },
-        scales: chart.type === 'pie' ? {} : {
-          x: { ticks: { color: getCssVar('--text-dim') }, grid: { color: getCssVar('--border-soft') } },
-          y: { ticks: { color: getCssVar('--text-dim') }, grid: { color: getCssVar('--border-soft') } },
+        plugins: {
+          legend: { display: datasets.length > 1 || isCircular || isRadar, labels: { color: getCssVar('--text') } },
+          title: { display: !!chart.title, text: chart.title || '', color: getCssVar('--text') },
         },
+        scales: isCircular ? {} : (isRadar ? {
+          r: { ticks: { color: getCssVar('--text-dim') }, grid: { color: getCssVar('--border-soft') } },
+        } : {
+          x: { ticks: { color: getCssVar('--text-dim') }, grid: { color: getCssVar('--border-soft') }, title: { display: true, text: 'X', color: getCssVar('--text-dim') } },
+          y: { ticks: { color: getCssVar('--text-dim') }, grid: { color: getCssVar('--border-soft') }, title: { display: true, text: 'Y', color: getCssVar('--text-dim') } },
+        }),
       },
     });
   }
