@@ -228,6 +228,7 @@ const TextEditor = (() => {
         mode: MODE_FOR_EXT[(f.name.split('.').pop() || 'txt').toLowerCase()] || 'txt',
       });
       UI.toast(`Opened ${f.name}`, 'success');
+      addRecent(f.handle || null, f.name);
     } catch (e) {
       if (e.name !== 'AbortError') UI.toast('Open failed: ' + e.message, 'error');
     }
@@ -380,6 +381,7 @@ const TextEditor = (() => {
   // left the old entry behind as a ghost tab, and two files with the same
   // name overwrote each other.)
   const SESSION_KEY = 'texteditor:session';
+  const RECENT_KEY = 'texteditor:recent';
   let autosaveTimer = null;
   function autosaveSoon() {
     clearTimeout(autosaveTimer);
@@ -472,6 +474,61 @@ const TextEditor = (() => {
     if (force || autosaveTimer) return autosaveNow();
   }
 
+  async function loadRecentHandles() {
+    try {
+      const r = await Storage.load(RECENT_KEY);
+      if (r && Array.isArray(r.handles)) return r.handles.filter(h => h && typeof h === 'object');
+    } catch (e) { /* ignore */ }
+    return [];
+  }
+  async function saveRecentHandles(handles) {
+    try { await Storage.save(RECENT_KEY, { handles }); } catch (e) { /* ignore */ }
+  }
+  async function addRecent(handle, name) {
+    if (!handle) return;
+    const list = await loadRecentHandles();
+    // de-dupe by name
+    const filtered = list.filter(h => !(h && h.name === name));
+    filtered.unshift({ handle, name });
+    if (filtered.length > 8) filtered.length = 8;
+    await saveRecentHandles(filtered);
+  }
+  async function openRecent() {
+    const list = await loadRecentHandles();
+    if (!list.length) { UI.toast('No recent files', 'info'); return; }
+    const body = document.createElement('div');
+    body.className = 'about-body';
+    const ul = document.createElement('ul');
+    ul.style.listStyle = 'none';
+    ul.style.padding = '0';
+    list.forEach((entry, i) => {
+      const li = document.createElement('li');
+      li.style.margin = '4px 0';
+      const btn = UI.button(entry.name || ('File ' + (i + 1)), { onClick: async () => {
+        d.close();
+        try {
+          const handle = entry.handle;
+          const f = await handle.getFile();
+          const bytes = new Uint8Array(await f.arrayBuffer());
+          const sniffed = Util.sniffEncoding(bytes);
+          const decoded = Util.decodeText(bytes, sniffed);
+          newBuffer({
+            name: f.name, text: decoded.text, handle, encoding: decoded.encoding,
+            mode: MODE_FOR_EXT[(f.name.split('.').pop() || 'txt').toLowerCase()] || 'txt',
+          });
+          UI.toast('Opened ' + f.name, 'success');
+          addRecent(handle, f.name);
+        } catch (e) {
+          UI.toast('Could not reopen: ' + (e.message || e), 'error');
+        }
+      }});
+      li.appendChild(btn);
+      ul.appendChild(li);
+    });
+    body.appendChild(ul);
+    const d = UI.dialog({ title: 'Recent files', body, okText: 'Close', cancelText: null });
+  }
+
   function wireEvents() {
     const ta = els.textarea();
     // beforeinput: the undo entry is the text as it was BEFORE the change
@@ -503,6 +560,7 @@ const TextEditor = (() => {
 
     $('teNew').onclick = () => newBuffer();
     $('teOpen').onclick = openFile;
+    const teRecent = $('teRecent'); if (teRecent) teRecent.onclick = openRecent;
     $('teSave').onclick = () => saveFile(false);
     $('teSaveAs').onclick = () => saveFile(true);
 
