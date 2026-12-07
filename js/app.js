@@ -88,6 +88,40 @@
     UI.dialog({ title: 'About PocketOffice', body, okText: 'Close', cancelText: null });
   }
 
+  function showShortcuts() {
+    const body = document.createElement('div');
+    body.className = 'about-body';
+    const rows = [
+      ['Alt+1 … Alt+6', 'Switch to Writer / Calc / Impress / Text Editor / PDF Tools / Markdown'],
+      ['Ctrl/Cmd+K', 'Open the command palette'],
+      ['Ctrl/Cmd+S', 'Save the current document'],
+      ['Ctrl/Cmd+Z', 'Undo'],
+      ['Ctrl/Cmd+Y', 'Redo'],
+      ['Ctrl/Cmd+F', 'Find (where available)'],
+      ['?', 'Show this shortcuts list'],
+      ['Esc', 'Close dialogs and palettes'],
+    ];
+    const table = document.createElement('table');
+    table.style.width = '100%';
+    table.style.borderCollapse = 'collapse';
+    rows.forEach(([k, v]) => {
+      const tr = document.createElement('tr');
+      const td1 = document.createElement('td');
+      td1.style.padding = '4px 8px 4px 0';
+      td1.style.fontFamily = 'var(--font-mono)';
+      td1.style.whiteSpace = 'nowrap';
+      td1.textContent = k;
+      const td2 = document.createElement('td');
+      td2.style.padding = '4px 0';
+      td2.textContent = v;
+      tr.appendChild(td1);
+      tr.appendChild(td2);
+      table.appendChild(tr);
+    });
+    body.appendChild(table);
+    UI.dialog({ title: 'Keyboard shortcuts', body, okText: 'Close', cancelText: null });
+  }
+
   // ---- Backup & storage ----
   const fmtBytes = (n) => n == null ? '?' : n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB'
     : n < 1024 * 1024 * 1024 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1073741824).toFixed(1) + ' GB';
@@ -479,6 +513,7 @@
     { id: 'theme',        label: 'Toggle dark / light theme', run: () => toggleTheme() },
     { id: 'backup',       label: 'Backup all documents',    run: () => backupNow() },
     { id: 'about',        label: 'About PocketOffice',      run: () => showAbout() },
+    { id: 'shortcuts',   label: 'Keyboard shortcuts',      run: () => showShortcuts() },
   ];
 
   let cmdkBackdrop = null, cmdkActive = 0, cmdkFiltered = [];
@@ -542,6 +577,9 @@
   }
 
   document.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) || '';
+    const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable);
+    if (!typing && e.key === '?') { e.preventDefault(); showShortcuts(); return; }
     if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       if (cmdkBackdrop) closeCmdk(); else openCmdk();
