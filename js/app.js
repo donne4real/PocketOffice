@@ -186,6 +186,58 @@
     }
   }
 
+  const SNAP_KEY = 'backup:snapshots';
+  const plainValue = (v) => JSON.parse(JSON.stringify(v, (k, val) => (k === 'handle' ? null : val)));
+  async function listSnapshots() {
+    try { const r = await Storage.load(SNAP_KEY); return (r && Array.isArray(r.list)) ? r.list : []; }
+    catch (e) { return []; }
+  }
+  async function saveSnapshot() {
+    if (Storage.role === 'secondary') { UI.toast('Close the other PocketOffice window first.', 'warn', 8000); return; }
+    try {
+      flushAll();
+      await new Promise(r => setTimeout(r, 400));
+      const records = (await Storage.list())
+        .filter(r => typeof r.key === 'string' && !r.key.startsWith('fs:'))
+        .map(r => ({ key: r.key, value: plainValue(r.value), updatedAt: r.updatedAt || Date.now() }));
+      const list = await listSnapshots();
+      list.unshift({ id: Date.now(), name: 'Snapshot ' + new Date().toLocaleString(), created: new Date().toISOString(), records });
+      if (list.length > 10) list.length = 10;
+      await Storage.save(SNAP_KEY, { list });
+      UI.toast('Snapshot saved', 'success', 2500);
+      refreshSnapshots();
+    } catch (e) { UI.toast('Snapshot failed: ' + (e.message || e), 'error', 6000); }
+  }
+  async function refreshSnapshots() {
+    const list = await listSnapshots();
+    const container = document.getElementById('snapList');
+    if (!container) return;
+    container.innerHTML = '';
+    if (!list.length) { container.innerHTML = '<p class="muted small">No snapshots yet.</p>'; return; }
+    list.forEach(snap => {
+      const row = document.createElement('div');
+      row.className = 'menu-col';
+      row.style.flexDirection = 'row';
+      row.style.alignItems = 'center';
+      row.style.gap = '8px';
+      const label = document.createElement('span');
+      label.style.flex = '1';
+      label.textContent = snap.name + ' (' + (snap.records ? snap.records.length : 0) + ' keys)';
+      const btn = UI.button('Restore', { onClick: async () => {
+        const ok = await UI.confirm({ title: 'Restore snapshot?', message: 'Replace all open documents with this snapshot and reload?', okText: 'Replace and reload', danger: true });
+        if (!ok) return;
+        try {
+          window.PO_RESTORING = true;
+          await Storage.replaceAll(snap.records);
+          location.reload();
+        } catch (e) { window.PO_RESTORING = false; UI.toast('Restore failed: ' + (e.message || e), 'error'); }
+      } });
+      row.appendChild(label);
+      row.appendChild(btn);
+      container.appendChild(row);
+    });
+  }
+
   async function showBackup() {
     const body = document.createElement('div');
     body.className = 'about-body';
@@ -198,6 +250,11 @@
         <button class="tb-btn primary justify-start" id="bkNow">💾 Back up all documents (.zip)</button>
         <button class="tb-btn justify-start" id="bkRestore">📂 Restore from a backup…</button>
       </div>
+      <p class="muted tight" style="margin-top:10px"><b>Snapshots</b> (stored in this browser, up to 10):</p>
+      <div class="menu-col">
+        <button class="tb-btn justify-start" id="bkSnap">📸 Save snapshot now</button>
+      </div>
+      <div id="snapList" class="menu-col"></div>
       <p class="muted tight" id="bkLast"></p>
       <p class="muted tight" id="bkUsage">Checking storage…</p>
       <p class="muted tight" id="bkPersist"></p>`;
@@ -207,6 +264,8 @@
     showLast();
     body.querySelector('#bkNow').onclick = async () => { if (await backupNow()) showLast(); };
     body.querySelector('#bkRestore').onclick = () => { d.close(); restoreBackup(); };
+    body.querySelector('#bkSnap').onclick = () => saveSnapshot();
+    refreshSnapshots();
     const h = await Storage.health();
     const usage = body.querySelector('#bkUsage'), persist = body.querySelector('#bkPersist');
     if (!usage.isConnected) return;
