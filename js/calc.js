@@ -1780,6 +1780,52 @@ const Calc = (() => {
     }
   }
 
+  // ---------- Find & replace ----------
+  function addrIndex(addr) {
+    const p = parseAddr(addr);
+    return p ? p.row * COLS + p.col : -1;
+  }
+  function findNextCell(needle) {
+    const n = needle.toLowerCase();
+    const keys = Object.keys(data).filter(a => {
+      const raw = rawOf(a).toLowerCase();
+      const disp = (displayOf(data[a]).text || '').toLowerCase();
+      return raw.includes(n) || disp.includes(n);
+    });
+    if (!keys.length) return null;
+    keys.sort((a, b) => addrIndex(a) - addrIndex(b));
+    const ai = addrIndex(activeCell);
+    let pick = keys.find(k => addrIndex(k) > ai);
+    if (!pick) pick = keys[0];
+    return pick;
+  }
+  function findInCalc() {
+    const q = window.prompt('Find in sheet:');
+    if (q == null || q === '') return;
+    const found = findNextCell(q);
+    if (found) { setActive(found); UI.toast('Found ' + found, 'success', 1800); }
+    else UI.toast('Not found', 'warn', 1800);
+  }
+  function replaceInCalc() {
+    const q = window.prompt('Find:');
+    if (q == null || q === '') return;
+    const repl = window.prompt('Replace with:');
+    if (repl == null) return;
+    const n = q.toLowerCase();
+    let count = 0;
+    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+    for (const addr of Object.keys(data)) {
+      const raw = rawOf(addr);
+      if (!raw || raw.startsWith('=')) continue;
+      if (!raw.toLowerCase().includes(n)) continue;
+      setRaw(addr, raw.replace(re, repl));
+      count++;
+      renderCell(addr);
+    }
+    if (count) recalcAll();
+    UI.toast(count ? ('Replaced in ' + count + ' cell' + (count === 1 ? '' : 's')) : 'No matches', count ? 'success' : 'warn', 2500);
+  }
+
   function buildToolbar() {
     const tb = $('calcToolbar');
     tb.innerHTML = '';
@@ -1795,6 +1841,10 @@ const Calc = (() => {
     tb.appendChild(sep());
     tb.appendChild(btn('⬇ Fill down', fillDown, 'Fill value down (Ctrl+D)'));
     tb.appendChild(btn('🧹 Clear sheet', clearSheet, 'Erase all cells', ));
+    tb.appendChild(sep());
+    tb.appendChild(btn('🔍 Find', findInCalc, 'Find a value in this sheet'));
+    tb.appendChild(btn('🔁 Replace', replaceInCalc, 'Find and replace values'));
+
     tb.appendChild(sep());
     tb.appendChild(btn('📉 Chart', () => addChartDialog(), 'Create a chart from a cell range'));
     tb.appendChild(sep());
