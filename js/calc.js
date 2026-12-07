@@ -212,6 +212,7 @@ const Calc = (() => {
   // ---------- Charts ----------
   // Each chart: { id, type: 'bar'|'line'|'pie', range, title, x, y, w, h }
   let charts = [];
+  let condRules = [];
   let chartSeq = 1;
 
   function addChartDialog(editChart = null) {
@@ -487,6 +488,7 @@ const Calc = (() => {
     el.setAttribute('aria-label', text ? addr + ' ' + text : addr);
     el.classList.remove('calc-num', 'calc-str', 'calc-bool', 'calc-err');
     if (kind) el.classList.add(kind);
+    applyCondFmt(el, addr);
     el._shown = text;
     el._kind = kind;
   }
@@ -1331,7 +1333,7 @@ const Calc = (() => {
     const n = sheetSeq++;
     const id = 's' + n;
     if (!name) name = 'Sheet-' + n;
-    const sheet = { id, name, data: d || Object.create(null), charts: c, activeCell: 'A1', book, sheetName, freeze: false, filter: null };
+    const sheet = { id, name, data: d || Object.create(null), charts: c, condRules: [], activeCell: 'A1', book, sheetName, freeze: false, filter: null };
     sheets.push(sheet);
     return sheet;
   }
@@ -1354,7 +1356,7 @@ const Calc = (() => {
       if (cur) cur.activeCell = activeCell;
       activeSheetId = id;
       const s = activeSheet();
-      data = s.data; charts = s.charts;
+      data = s.data; charts = s.charts; condRules = s.condRules || (s.condRules = []);
       activeCell = s.activeCell || 'A1';
       editingCell = null;
       $('calcFx').value = '';
@@ -1386,7 +1388,7 @@ const Calc = (() => {
       destroyChartInstances($('calcChartLayer'));
       // Park the closed sheet for Ctrl+Shift+T reopen. For the active sheet
       // the live bindings ARE its data (shared references), so snapshot as-is.
-      closedSheets.unshift({ id: s.id, name: s.name, data: s.data, charts: s.charts, activeCell: s.activeCell, book: s.book, sheetName: s.sheetName, freeze: !!s.freeze });
+      closedSheets.unshift({ id: s.id, name: s.name, data: s.data, charts: s.charts, condRules: s.condRules, activeCell: s.activeCell, book: s.book, sheetName: s.sheetName, freeze: !!s.freeze });
       if (closedSheets.length > 10) closedSheets.length = 10;
       sheets.splice(i, 1);
       if (activeSheetId === id) {
@@ -1410,7 +1412,7 @@ const Calc = (() => {
   function reopenSheet() {
     if (!closedSheets.length) { UI.toast('No recently closed sheets', 'info'); return; }
     const s = closedSheets.shift();
-    sheets.push({ id: s.id, name: s.name, data: s.data, charts: s.charts, activeCell: s.activeCell, book: s.book, sheetName: s.sheetName, freeze: !!s.freeze, filter: null });
+    sheets.push({ id: s.id, name: s.name, data: s.data, charts: s.charts, condRules: s.condRules || [], activeCell: s.activeCell, book: s.book, sheetName: s.sheetName, freeze: !!s.freeze, filter: null });
     activateSheet(s.id);
     markDirty();
     UI.toast(`Reopened ${s.name}`, 'success');
@@ -1690,7 +1692,7 @@ const Calc = (() => {
           if (s.data[k].fmt) fmts[k] = s.data[k].fmt;
         }
         return {
-          id: s.id, name: s.name, cells, fmts, freeze: !!s.freeze, charts: s.charts,
+          id: s.id, name: s.name, cells, fmts, freeze: !!s.freeze, charts: s.charts, condRules: s.condRules || [],
           book: s.book || null, sheetName: s.sheetName || null,
           activeCell: s.id === activeSheetId ? activeCell : s.activeCell,
         };
@@ -1749,7 +1751,7 @@ const Calc = (() => {
           const id = (typeof s.id === 'string' && !seen.has(s.id)) ? s.id : null;
           if (id) seen.add(id);
           sheets.push({
-            id, name: s.name || 'Sheet', data: d, charts: ch,
+            id, name: s.name || 'Sheet', data: d, charts: ch, condRules: Array.isArray(s.condRules) ? s.condRules : [],
             activeCell: s.activeCell || 'A1',
             book: s.book || null, sheetName: s.sheetName || null,
             freeze: !!s.freeze, filter: null,
@@ -1768,7 +1770,7 @@ const Calc = (() => {
           for (const k of Object.keys(cells)) d[k] = { raw: cells[k] };
           const ch = Array.isArray(legacy.charts) ? legacy.charts : [];
           for (const c of ch) chartSeq = Math.max(chartSeq, parseInt((c.id || 'ch0').slice(2)) + 1);
-          sheets.push({ id: 's1', name: 'Sheet-1', data: d, charts: ch, activeCell: 'A1' });
+          sheets.push({ id: 's1', name: 'Sheet-1', data: d, charts: ch, condRules: [], activeCell: 'A1' });
           sheetSeq = 2;
           activateSheet('s1');
         } else {
@@ -1826,6 +1828,98 @@ const Calc = (() => {
     UI.toast(count ? ('Replaced in ' + count + ' cell' + (count === 1 ? '' : 's')) : 'No matches', count ? 'success' : 'warn', 2500);
   }
 
+  // ---------- Conditional formatting ----------
+  function inRangeAddr(addr, spec) {
+    const r = parseRangeSpec(spec);
+    if (!r) return true;
+    const p = parseAddr(addr);
+    if (!p) return false;
+    return p.col >= r.c1 && p.col <= r.c2 && p.row >= r.r1 && p.row <= r.r2;
+  }
+  function condMatch(rule, addr) {
+    const cell = data[addr];
+    const val = cell ? cell.value : '';
+    const num = typeof val === 'number' ? val : parseFloat(val);
+    const rv = parseFloat(rule.value);
+    const sval = String(val == null ? '' : val).toLowerCase();
+    const srule = String(rule.value == null ? '' : rule.value).toLowerCase();
+    switch (rule.op) {
+      case '>':  return !isNaN(num) && !isNaN(rv) && num > rv;
+      case '>=': return !isNaN(num) && !isNaN(rv) && num >= rv;
+      case '<':  return !isNaN(num) && !isNaN(rv) && num < rv;
+      case '<=': return !isNaN(num) && !isNaN(rv) && num <= rv;
+      case '=':  return sval === srule;
+      case '!=': return sval !== srule;
+      case 'contains': return sval.includes(srule);
+    }
+    return false;
+  }
+  function applyCondFmt(el, addr) {
+    for (const rule of condRules) {
+      if (rule.range && !inRangeAddr(addr, rule.range)) continue;
+      if (condMatch(rule, addr)) {
+        if (rule.bg) el.style.backgroundColor = rule.bg;
+        if (rule.fg) el.style.color = rule.fg;
+        return;
+      }
+    }
+  }
+  function condFormatDialog() {
+    const ub = usedBounds();
+    const defaultRange = sel && sel.c1 != null ? rangeLabel(sel) : (ub ? rangeLabel(ub) : 'A1:Z100');
+    const body = document.createElement('div');
+    body.innerHTML = `
+      <div class="row"><label>Range</label><input id="cfRange" class="tb-input" value="${defaultRange}" style="flex:1" /></div>
+      <div class="row"><label>Condition</label>
+        <select id="cfOp">
+          <option value=">">greater than</option>
+          <option value="<">less than</option>
+          <option value=">=">greater or equal</option>
+          <option value="<=">less or equal</option>
+          <option value="=">equals</option>
+          <option value="!=">not equals</option>
+          <option value="contains">contains text</option>
+        </select>
+      </div>
+      <div class="row"><label>Value</label><input id="cfValue" class="tb-input" style="flex:1" /></div>
+      <div class="row"><label>Background</label><input type="color" id="cfBg" value="#ffeb3b" /></div>
+      <div class="row"><label>Text color</label><input type="color" id="cfFg" value="#000000" /></div>
+      <p class="muted small">Rules are evaluated top-down; the first match wins. Applies on render.</p>
+    `;
+    UI.linkLabels(body);
+    UI.dialog({
+      title: 'Conditional formatting',
+      body,
+      okText: 'Add rule',
+      onOk: () => {
+        const range = body.querySelector('#cfRange').value.trim() || defaultRange;
+        const op = body.querySelector('#cfOp').value;
+        const value = body.querySelector('#cfValue').value;
+        const bg = body.querySelector('#cfBg').value;
+        const fg = body.querySelector('#cfFg').value;
+        condRules.push({ range, op, value, bg, fg });
+        // force re-render
+        for (const addr of Object.keys(data)) {
+          const el = cellEls.get(addr);
+          if (el) { el._sig = undefined; el._shown = undefined; }
+        }
+        renderAll();
+        markDirty();
+        UI.toast('Conditional format added', 'success', 1800);
+      },
+    });
+  }
+  function clearCondFormats() {
+    condRules.length = 0;
+    for (const addr of Object.keys(data)) {
+      const el = cellEls.get(addr);
+      if (el) { el._sig = undefined; el._shown = undefined; }
+    }
+    renderAll();
+    markDirty();
+    UI.toast('Conditional formats cleared', 'info', 1800);
+  }
+
   function buildToolbar() {
     const tb = $('calcToolbar');
     tb.innerHTML = '';
@@ -1844,6 +1938,9 @@ const Calc = (() => {
     tb.appendChild(sep());
     tb.appendChild(btn('🔍 Find', findInCalc, 'Find a value in this sheet'));
     tb.appendChild(btn('🔁 Replace', replaceInCalc, 'Find and replace values'));
+    tb.appendChild(sep());
+    tb.appendChild(btn('🎨 Cond. format', condFormatDialog, 'Add conditional formatting rule'));
+    tb.appendChild(btn('🧹 Clear CF', clearCondFormats, 'Remove all conditional formats'));
 
     tb.appendChild(sep());
     tb.appendChild(btn('📉 Chart', () => addChartDialog(), 'Create a chart from a cell range'));
