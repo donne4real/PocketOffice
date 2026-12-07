@@ -334,7 +334,7 @@
       <p class="muted tight" id="bkLast"></p>
       <p class="muted tight" id="bkUsage">Checking storage…</p>
       <p class="muted tight" id="bkPersist"></p>`;
-    const d = UI.dialog({ title: 'Backup & storage', body, okText: 'Close', cancelText: null });
+    const d = UI.dialog({ title: I18n.t('backup.title'), body, okText: I18n.t('common.close'), cancelText: null });
     const last = body.querySelector('#bkLast');
     const showLast = () => { last.textContent = 'Last backup from this browser: ' + lastBackupText(); };
     showLast();
@@ -583,6 +583,13 @@
     });
     document.getElementById('themeToggle').addEventListener('click', toggleTheme);
     document.getElementById('aboutBtn').addEventListener('click', showAbout);
+    const langBtn = document.getElementById('langBtn');
+    if (langBtn) langBtn.addEventListener('click', () => {
+      const langs = I18n.available();
+      const cur = I18n.getLang();
+      const next = langs[(langs.indexOf(cur) + 1) % langs.length];
+      I18n.setLang(next);
+    });
     document.getElementById('backupBtn').addEventListener('click', showBackup);
     wireStorageHealth();
     wireOffline();
@@ -638,7 +645,7 @@
     let last = 'text';
     try { last = localStorage.getItem('po:tool') || 'text'; } catch (e) { /* ignore */ }
     setApp(apps.includes(last) ? last : 'text');
-    UI.toast('PocketOffice ready — Alt+1..6 to switch apps, Ctrl+K for commands', 'success', 4000);
+    UI.toast(I18n.t('app.ready'), 'success', 4000);
   // ---- Command palette (Ctrl/Cmd+K) ----
   const COMMANDS = () => [
     { id: 'app:writer',   label: 'Switch to Writer',        run: () => setApp('writer') },
