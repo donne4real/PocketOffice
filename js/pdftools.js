@@ -73,7 +73,7 @@ const PdfTools = (() => {
     // 'unsafe-inline' in the CSP style-src directive, but a class doesn't.
     for (const id of ['pdfClose','pdfNavSep','pdfPrev','pdfPageInfo','pdfNext','pdfZoomSep','pdfZoomOut','pdfZoomInfo','pdfZoomIn',
                       'pdfMergeBtn','pdfSplitBtn','pdfRotateBtn','pdfDeleteBtn','pdfTextBtn','pdfSignBtn','pdfSaveBtn','pdfSep2',
-                      'pdfUndoBtn','pdfRedoBtn','pdfExportTextBtn','pdfFindBtn']) {
+                      'pdfUndoBtn','pdfRedoBtn','pdfExportTextBtn','pdfFindBtn','pdfFormBtn']) {
       const el = $(id); if (el) el.classList.toggle('hidden', !v);
     }
     const empty = $('pdfEmpty'); if (empty) empty.classList.toggle('hidden', v);
@@ -628,6 +628,49 @@ const PdfTools = (() => {
     }
   }
 
+  async function fillForm() {
+    if (!pdfBytes) { UI.toast('Open a PDF first', 'warn'); return; }
+    try {
+      await Libs.need('pdflib');
+      const src = await PL().PDFDocument.load(pdfBytes);
+      const form = src.getForm();
+      const fields = form.getFields();
+      if (!fields.length) { UI.toast('This PDF has no form fields', 'info'); return; }
+      let changed = false;
+      for (const field of fields) {
+        const name = field.getName();
+        const type = field.constructor && field.constructor.name;
+        try {
+          if (type === 'PDFTextField') {
+            const v = window.prompt('Field: ' + name, field.getText() || '');
+            if (v === null) continue;
+            field.setText(v); changed = true;
+          } else if (type === 'PDFCheckBox') {
+            const v = window.prompt('Field: ' + name + ' (true/false)', field.isChecked() ? 'true' : 'false');
+            if (v === null) continue;
+            if (String(v).toLowerCase().startsWith('t')) field.check(); else field.uncheck();
+            changed = true;
+          } else if (type === 'PDFDropdown' || type === 'PDFOptionList' || type === 'PDFRadioGroup') {
+            const opts = field.getOptions ? field.getOptions() : [];
+            const cur = (field.getSelected && field.getSelected()) || '';
+            const v = window.prompt('Field: ' + name + (opts.length ? '\nOptions: ' + opts.join(', ') : ''), cur);
+            if (v === null) continue;
+            if (opts.length && !opts.includes(v)) { UI.toast('Not a valid option for ' + name, 'warn'); continue; }
+            field.select(v); changed = true;
+          } else {
+            // Unknown field type: skip silently.
+          }
+        } catch (e) { UI.toast('Could not set ' + name + ': ' + (e.message || e), 'warn'); }
+      }
+      if (!changed) return;
+      const bytes = await src.save();
+      await loadBytes(bytes, fileName, { dirty: true });
+      UI.toast('Form filled and saved', 'success');
+    } catch (e) {
+      if (e.name !== 'AbortError') UI.toast('Form fill failed: ' + (e.message || e), 'error');
+    }
+  }
+
   async function saveDoc() {
     if (!pdfBytes) { UI.toast('Nothing to save', 'warn'); return; }
     const thisDoc = docSeq;
@@ -686,6 +729,7 @@ const PdfTools = (() => {
     $('pdfSaveBtn').onclick = saveDoc;
     if ($('pdfExportTextBtn')) $('pdfExportTextBtn').onclick = exportText;
     if ($('pdfFindBtn')) $('pdfFindBtn').onclick = findInPdf;
+    if ($('pdfFormBtn')) $('pdfFormBtn').onclick = fillForm;
     if ($('pdfUndoBtn')) $('pdfUndoBtn').onclick = doUndo;
     if ($('pdfRedoBtn')) $('pdfRedoBtn').onclick = doRedo;
     // Nothing keeps a PDF's changes but a saved file (the other tools remember
