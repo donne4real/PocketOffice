@@ -55,7 +55,39 @@ const Calc = (() => {
 
   // Recompute every formula on the active sheet in one memoized pass.
   function recalcAll() {
+    // Drop cells that were filled by a previous spill so they don't block
+    // the new one (and don't linger as stale values).
+    for (const addr of Object.keys(data)) {
+      if (data[addr] && data[addr]._spill) delete data[addr];
+    }
     Formula.recalcSheet(data, resolverFor(activeSheet()));
+    // Spill array results into the cells to the right and below.
+    for (const addr of Object.keys(data)) {
+      const cell = data[addr];
+      if (!cell || !Array.isArray(cell.value)) continue;
+      const grid = Array.isArray(cell.value[0]) ? cell.value : cell.value.map(v => [v]);
+      const rdim = grid.length, cdim = grid[0] ? grid[0].length : 1;
+      const pos = parseAddr(addr);
+      if (!pos) continue;
+      let blocked = false;
+      for (let r = 0; r < rdim && !blocked; r++) {
+        for (let c = 0; c < cdim; c++) {
+          if (r === 0 && c === 0) continue;
+          const a2 = keyOf(pos.col + c, pos.row + r);
+          const other = data[a2];
+          if (other && (other.raw !== '' || other.fmt || other._spill)) { blocked = true; break; }
+        }
+      }
+      if (blocked) { cell.value = '#SPILL!'; continue; }
+      cell.value = grid[0][0];
+      for (let r = 0; r < rdim; r++) {
+        for (let c = 0; c < cdim; c++) {
+          if (r === 0 && c === 0) continue;
+          const a2 = keyOf(pos.col + c, pos.row + r);
+          data[a2] = { raw: '', value: grid[r][c], _spill: true };
+        }
+      }
+    }
     if (charts.length) refreshChartData();
   }
   // Sheet names in formulas ('Sheet 2'!A1, Data!B3). A name first matches a
@@ -470,7 +502,7 @@ const Calc = (() => {
   // unchanged, so a recalc only touches cells whose display changed.
   // What a cell shows: its value under the cell's number format.
   function displayOf(cell) {
-    if (!cell || cell.raw === '' || cell.raw == null) return { text: '', kind: '' };
+    if (!cell || (cell.raw === '' && !cell._spill) || cell.raw == null) return { text: '', kind: '' };
     const v = cell.value;
     if (typeof v === 'number') return { text: Formula.formatValue(v, cell.fmt && cell.fmt.nf), kind: 'calc-num' };
     if (typeof v === 'boolean') return { text: v ? 'TRUE' : 'FALSE', kind: 'calc-bool' };
@@ -512,6 +544,7 @@ const Calc = (() => {
   // Set a cell's content. Clearing keeps the cell's formatting, like Excel.
   function setRaw(addr, raw) {
     const cell = data[addr];
+    if (cell) delete cell._spill;
     if (raw === '' || raw == null) {
       if (cell && cell.fmt) { cell.raw = ''; cell.value = ''; }
       else delete data[addr];

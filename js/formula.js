@@ -1053,7 +1053,7 @@ const Formula = (() => {
           return valueOf(other, a);
         },
       };
-      const v = scalar(evaluate(cell._ast, env));
+      const v = evaluate(cell._ast, env);
       return v == null ? '' : v;
     }
     return valueOf;
