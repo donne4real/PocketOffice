@@ -73,7 +73,7 @@ const PdfTools = (() => {
     // 'unsafe-inline' in the CSP style-src directive, but a class doesn't.
     for (const id of ['pdfClose','pdfNavSep','pdfPrev','pdfPageInfo','pdfNext','pdfZoomSep','pdfZoomOut','pdfZoomInfo','pdfZoomIn',
                       'pdfMergeBtn','pdfSplitBtn','pdfRotateBtn','pdfDeleteBtn','pdfTextBtn','pdfSignBtn','pdfSaveBtn','pdfSep2',
-                      'pdfUndoBtn','pdfRedoBtn','pdfExportTextBtn']) {
+                      'pdfUndoBtn','pdfRedoBtn','pdfExportTextBtn','pdfFindBtn']) {
       const el = $(id); if (el) el.classList.toggle('hidden', !v);
     }
     const empty = $('pdfEmpty'); if (empty) empty.classList.toggle('hidden', v);
@@ -604,6 +604,30 @@ const PdfTools = (() => {
     }
   }
 
+  async function findInPdf() {
+    if (!pdfDoc) { UI.toast('Open a PDF first', 'warn'); return; }
+    const q = window.prompt('Find in PDF:');
+    if (!q) return;
+    const needle = q.toLowerCase();
+    try {
+      await ensurePdfjs();
+      for (let i = 0; i < pdfDoc.numPages; i++) {
+        const page = await pdfDoc.getPage(i + 1);
+        const tc = await page.getTextContent();
+        const text = tc.items.map(it => it.str || '').join(' ').toLowerCase();
+        if (text.includes(needle)) {
+          const wraps = document.querySelectorAll('.pdf-pagewrap');
+          if (wraps[i]) wraps[i].scrollIntoView({ block: 'start' });
+          UI.toast('Found on page ' + (i + 1), 'success', 2000);
+          return;
+        }
+      }
+      UI.toast('Not found', 'warn', 2000);
+    } catch (e) {
+      UI.toast('Search failed: ' + (e.message || e), 'error');
+    }
+  }
+
   async function saveDoc() {
     if (!pdfBytes) { UI.toast('Nothing to save', 'warn'); return; }
     const thisDoc = docSeq;
@@ -661,6 +685,7 @@ const PdfTools = (() => {
     $('pdfSignBtn').onclick = signDraw;
     $('pdfSaveBtn').onclick = saveDoc;
     if ($('pdfExportTextBtn')) $('pdfExportTextBtn').onclick = exportText;
+    if ($('pdfFindBtn')) $('pdfFindBtn').onclick = findInPdf;
     if ($('pdfUndoBtn')) $('pdfUndoBtn').onclick = doUndo;
     if ($('pdfRedoBtn')) $('pdfRedoBtn').onclick = doRedo;
     // Nothing keeps a PDF's changes but a saved file (the other tools remember
