@@ -16,6 +16,8 @@ for %%E in (docx xlsx xls csv pptx pdf md txt html htm) do (
   echo    .%%E
 )
 
+reg delete "HKCU\Software\Classes\Applications\start.bat" /f >nul 2>&1
+
 echo.
 echo  Done.
 echo.

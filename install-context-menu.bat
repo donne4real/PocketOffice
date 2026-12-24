@@ -25,6 +25,13 @@ echo.
 echo  Adding "Open with PocketOffice" for this user (no admin rights needed)...
 echo.
 
+REM  The "Open with" list takes an entry's name from the program in its command
+REM  and cannot start a .bat by itself. Registering the launcher as an
+REM  application is what fixes both: the list shows "Open with PocketOffice"
+REM  and runs it through cmd.exe, which can start a .bat.
+reg add "HKCU\Software\Classes\Applications\start.bat" /v FriendlyAppName /d "Open with PocketOffice" /f >nul
+reg add "HKCU\Software\Classes\Applications\start.bat\shell\open\command" /ve /d "cmd.exe /c \"\"%FOLDER%start.bat\" \"%%1\"\"" /f >nul
+
 for %%E in (docx xlsx xls csv pptx pdf md txt html htm) do (
   REM  1) A program id, so the type appears in the "Open with" list.
   reg add "HKCU\Software\Classes\PocketOffice.%%E" /ve /d "PocketOffice document (.%%E)" /f >nul
