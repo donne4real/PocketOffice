@@ -47,8 +47,8 @@ for %%E in (docx xlsx xls csv pptx pdf md txt html htm) do (
 echo.
 echo  Done. Right-click one of those files and choose "Open with PocketOffice".
 echo.
-echo  Note: the file opens in the browser PocketOffice starts for it. If that
-echo  browser was already running, PocketOffice says it could not read the
-echo  file - drag the file onto the PocketOffice window instead.
+echo  Note: the file opens in a browser window of PocketOffice's own, so it
+echo  works even while your everyday browser is open. Dragging a file onto
+echo  that window always works too.
 echo.
 pause

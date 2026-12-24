@@ -159,12 +159,15 @@ from its new place.
 
 The file is handed to `start.bat`, which opens PocketOffice in Edge or Chrome
 with the file's path in the address and the browser started with
-`--allow-file-access-from-files` so the page may read it. Two honest limits:
-that switch only applies when the browser was **not already running** — an
-open browser takes the request and the switch is lost, so PocketOffice says it
-could not read the file and you drag the file onto the window instead — and a
-path containing `#` cannot be carried in a web address, so the launcher refuses
-it and points at drag-and-drop.
+`--allow-file-access-from-files` so the page may read it. A browser that is
+already running would take the request and drop that switch, so PocketOffice
+is given a browser profile of its own (`%LOCALAPPDATA%\PocketOffice\browser-profile`):
+that starts a separate copy which has the switch, so the file opens even while
+your everyday browser is open. Documents PocketOffice keeps live in that
+profile — the first launch after this change starts with an empty set, and the
+**🛟** backup button moves documents from one to the other. One honest limit
+remains: a path containing `#` cannot be carried in a web address, so the
+launcher refuses it and points at drag-and-drop.
 
 **3. Installed as an app (hosted copy).** Install PocketOffice from the site
 (About → Install PocketOffice as an app) and Windows offers it in "Open with"
